@@ -1,0 +1,84 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter Notebooks
+.ipynb_checkpoints/
+*.ipynb
+
+# Data directories (exclude datasets and processed data)
+data/raw/
+data/processed/
+data/metadata/
+
+# Experiments and outputs
+experiments/
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.hdf5
+
+# Logs
+*.log
+logs/
+tensorboard_logs/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.cache
+
+# Test outputs (keep test scripts, exclude test data)
+tests/**/output/
+tests/**/results/
+
+# Project specific
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.json
+*.csv
+!requirements.txt
+!configs/*.yaml
+!configs/*.yml
+
