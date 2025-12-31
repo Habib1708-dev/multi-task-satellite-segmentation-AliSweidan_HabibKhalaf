@@ -26,7 +26,7 @@ except ImportError:
 
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(project_root))
+sys.path.insert(0, str(project_root / "src"))
 
 from src.data.preprocess_deepglobe import tile_deepglobe_image_pair
 
