@@ -248,5 +248,79 @@ def plot_sample_patches(
     print(f"Saved: {output_path}")
 
 
+def plot_histogram(
+    data: List[float],
+    title: str,
+    xlabel: str,
+    output_path: Path,
+    bins: int = 50,
+    log_y: bool = False,
+    xlim: Optional[Tuple[float, float]] = None,
+    figsize: Tuple[int, int] = (10, 6)
+):
+    """Plot a single histogram."""
+    if not data:
+        print(f"No data to plot for {title}")
+        return
+    
+    set_plot_style()
+    fig, ax = plt.subplots(figsize=figsize)
+    ax.hist(data, bins=bins, color="#4c72b0", edgecolor="black", alpha=0.85)
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Count")
+    if log_y:
+        ax.set_yscale("log")
+    if xlim:
+        ax.set_xlim(*xlim)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {output_path}")
+
+
+def plot_histogram_multi(
+    datasets: Dict[str, List[float]],
+    title: str,
+    xlabel: str,
+    output_path: Path,
+    bins: int = 50,
+    log_y: bool = False,
+    figsize: Tuple[int, int] = (10, 6)
+):
+    """Plot multiple overlaid histograms for comparison."""
+    if not datasets:
+        print(f"No data to plot for {title}")
+        return
+    
+    set_plot_style()
+    fig, ax = plt.subplots(figsize=figsize)
+    colors = plt.cm.Set2(np.linspace(0, 1, len(datasets)))
+    
+    for (label, data), color in zip(datasets.items(), colors):
+        if not data:
+            continue
+        ax.hist(
+            data,
+            bins=bins,
+            alpha=0.5,
+            label=label,
+            color=color,
+            edgecolor="black",
+            linewidth=0.5,
+        )
+    
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Count")
+    if log_y:
+        ax.set_yscale("log")
+    ax.legend()
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Saved: {output_path}")
+
+
 
 

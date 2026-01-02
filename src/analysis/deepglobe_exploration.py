@@ -12,6 +12,7 @@ from typing import Dict, List, Tuple
 from collections import defaultdict
 import numpy as np
 import cv2
+from math import log2
 
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent
@@ -20,7 +21,8 @@ sys.path.insert(0, str(project_root))
 from src.analysis.visualization_utils import (
     plot_class_distribution,
     plot_grouped_bar_chart,
-    plot_sample_patches
+    plot_sample_patches,
+    plot_histogram,
 )
 
 # DeepGlobe class definitions
@@ -57,6 +59,13 @@ def compute_class_distribution_from_masks(mask_dir: Path, splits: List[str]) -> 
         Dictionary mapping split to {class_id: pixel_count}
     """
     distribution = {}
+    # Tile-level metrics
+    tile_background_pct = []
+    tile_nonbackground_pct = []
+    tile_dominant_class = []
+    tile_num_classes = []
+    tile_entropy = []
+    tile_diversity = []
     
     for split in splits:
         split_dir = mask_dir / "deepglobe" / split
@@ -79,10 +88,45 @@ def compute_class_distribution_from_masks(mask_dir: Path, splits: List[str]) -> 
             unique, counts = np.unique(mask, return_counts=True)
             for class_id, count in zip(unique, counts):
                 class_counts[int(class_id)] += int(count)
+
+            # Tile-level stats
+            total_pixels = mask.size
+            bg_pixels = dict(zip(unique, counts)).get(0, 0)
+            nb_pixels = total_pixels - bg_pixels
+            bg_pct = bg_pixels / total_pixels * 100
+            nb_pct = nb_pixels / total_pixels * 100
+            tile_background_pct.append(bg_pct)
+            tile_nonbackground_pct.append(nb_pct)
+
+            # Dominant class
+            dominant = unique[np.argmax(counts)]
+            tile_dominant_class.append(int(dominant))
+
+            # Number of classes
+            tile_num_classes.append(len(unique))
+
+            # Entropy and diversity
+            probs = counts / counts.sum()
+            entropy = -np.sum(probs * np.log2(probs))
+            tile_entropy.append(float(entropy))
+            # Diversity score: normalize by log2(k) where k = number of present classes
+            if len(unique) > 1:
+                diversity = entropy / log2(len(unique))
+            else:
+                diversity = 0.0
+            tile_diversity.append(float(diversity))
         
         distribution[split] = dict(class_counts)
     
-    return distribution
+    tile_stats = {
+        "background_pct": tile_background_pct,
+        "nonbackground_pct": tile_nonbackground_pct,
+        "dominant_class": tile_dominant_class,
+        "num_classes": tile_num_classes,
+        "entropy": tile_entropy,
+        "diversity": tile_diversity,
+    }
+    return distribution, tile_stats
 
 
 def get_sample_patches(mask_dir: Path, split: str, num_samples: int = 9) -> Tuple[List[Path], List[Path]]:
@@ -129,7 +173,7 @@ def main():
     
     # 1. Compute class distribution
     print("\n1. Computing class distribution from masks...")
-    distribution = compute_class_distribution_from_masks(data_dir, splits)
+    distribution, tile_stats = compute_class_distribution_from_masks(data_dir, splits)
     
     # 2. Calculate overall distribution
     print("\n2. Calculating overall statistics...")
@@ -199,6 +243,70 @@ def main():
             color_map=DEEPGLOBE_COLORS
         )
     
+    # 5. Tile-level statistic visualizations
+    print("\n5. Generating tile-level statistics visualizations...")
+    bg = tile_stats["background_pct"]
+    nb = tile_stats["nonbackground_pct"]
+    dom = tile_stats["dominant_class"]
+    numc = tile_stats["num_classes"]
+    ent = tile_stats["entropy"]
+    div = tile_stats["diversity"]
+
+    plot_histogram(
+        data=bg,
+        title="DeepGlobe - Tile Background Percentage",
+        xlabel="Background % (class 0)",
+        output_path=output_figures / "tiles_background_pct.png",
+        bins=50,
+        xlim=(0, 100),
+    )
+
+    plot_histogram(
+        data=nb,
+        title="DeepGlobe - Tile Non-Background Percentage",
+        xlabel="Non-Background %",
+        output_path=output_figures / "tiles_nonbackground_pct.png",
+        bins=50,
+        xlim=(0, 100),
+    )
+
+    # Dominant class counts
+    dom_counts = defaultdict(int)
+    for c in dom:
+        dom_counts[int(c)] += 1
+    plot_class_distribution(
+        class_counts=dict(dom_counts),
+        class_names=DEEPGLOBE_CLASS_NAMES,
+        title="DeepGlobe - Dominant Class per Tile",
+        output_path=output_figures / "tiles_dominant_class.png",
+    )
+
+    plot_histogram(
+        data=numc,
+        title="DeepGlobe - Number of Unique Classes per Tile",
+        xlabel="Unique Classes",
+        output_path=output_figures / "tiles_unique_classes.png",
+        bins=range(1, max(numc) + 2 if numc else 2),
+        xlim=(0.5, max(numc) + 0.5 if numc else 7.5),
+    )
+
+    plot_histogram(
+        data=ent,
+        title="DeepGlobe - Tile Entropy",
+        xlabel="Entropy (bits)",
+        output_path=output_figures / "tiles_entropy.png",
+        bins=50,
+    )
+
+    plot_histogram(
+        data=div,
+        title="DeepGlobe - Tile Diversity Score",
+        xlabel="Diversity (normalized entropy)",
+        output_path=output_figures / "tiles_diversity.png",
+        bins=50,
+        xlim=(0, 1),
+    )
+
     print("\n" + "=" * 70)
     print("DeepGlobe Exploration Complete!")
     print("=" * 70)

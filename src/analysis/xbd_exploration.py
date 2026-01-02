@@ -21,7 +21,8 @@ sys.path.insert(0, str(project_root))
 from src.analysis.visualization_utils import (
     plot_class_distribution,
     plot_grouped_bar_chart,
-    plot_sample_patches
+    plot_sample_patches,
+    plot_histogram,
 )
 
 # xBD class definitions
@@ -54,6 +55,15 @@ def compute_class_distribution_from_masks(mask_dir: Path, tiers: List[str]) -> D
         Dictionary mapping tier to {class_id: pixel_count}
     """
     distribution = {}
+    # Tile-level metrics
+    tile_background_pct = []
+    tile_nonbackground_pct = []
+    tile_building_pct = []
+    tile_damaged_pct = []
+    tile_dominant_class = []
+    tile_num_classes = []
+    tile_components = []
+    tile_dominant_damage = []
     
     for tier in tiers:
         tier_dir = mask_dir / "xbd" / tier
@@ -76,10 +86,63 @@ def compute_class_distribution_from_masks(mask_dir: Path, tiers: List[str]) -> D
             unique, counts = np.unique(mask, return_counts=True)
             for class_id, count in zip(unique, counts):
                 class_counts[int(class_id)] += int(count)
+
+            # Tile-level stats
+            total_pixels = mask.size
+            bg_pixels = dict(zip(unique, counts)).get(0, 0)
+            nb_pixels = total_pixels - bg_pixels
+            bg_pct = bg_pixels / total_pixels * 100
+            nb_pct = nb_pixels / total_pixels * 100
+            tile_background_pct.append(bg_pct)
+            tile_nonbackground_pct.append(nb_pct)
+
+            # Building and damage
+            building_pixels = sum(count for class_id, count in zip(unique, counts) if class_id in [1, 2, 3, 4])
+            damaged_pixels = sum(count for class_id, count in zip(unique, counts) if class_id in [2, 3, 4])
+            tile_building_pct.append(building_pixels / total_pixels * 100)
+            tile_damaged_pct.append(damaged_pixels / total_pixels * 100)
+
+            # Dominant class
+            dominant = unique[np.argmax(counts)]
+            tile_dominant_class.append(int(dominant))
+
+            # Number of classes
+            tile_num_classes.append(len(unique))
+
+            # Dominant damage class (1-4) or 0 if no building
+            damage_classes = {c: 0 for c in [1, 2, 3, 4]}
+            for c, cnt in zip(unique, counts):
+                if c in damage_classes:
+                    damage_classes[c] = cnt
+            if sum(damage_classes.values()) > 0:
+                dom_damage = max(damage_classes.keys(), key=lambda x: damage_classes[x])
+            else:
+                dom_damage = 0
+            tile_dominant_damage.append(int(dom_damage))
+
+            # Connected components for buildings
+            building_mask = (mask > 0).astype(np.uint8)
+            num_components, _ = cv2.connectedComponents(building_mask, connectivity=8)
+            # connectedComponents counts background as a component; subtract 1 when buildings exist
+            if building_pixels > 0 and num_components > 0:
+                num_components -= 1
+            else:
+                num_components = 0
+            tile_components.append(int(num_components))
         
         distribution[tier] = dict(class_counts)
     
-    return distribution
+    tile_stats = {
+        "background_pct": tile_background_pct,
+        "nonbackground_pct": tile_nonbackground_pct,
+        "building_pct": tile_building_pct,
+        "damaged_pct": tile_damaged_pct,
+        "dominant_class": tile_dominant_class,
+        "num_classes": tile_num_classes,
+        "dominant_damage": tile_dominant_damage,
+        "components": tile_components,
+    }
+    return distribution, tile_stats
 
 
 def compute_disaster_type_distribution(mask_dir: Path, tiers: List[str]) -> Dict[str, Dict[int, int]]:
@@ -183,7 +246,7 @@ def main():
     
     # 1. Compute class distribution by tier
     print("\n1. Computing class distribution from masks...")
-    tier_distribution = compute_class_distribution_from_masks(data_dir, tiers)
+    tier_distribution, tile_stats = compute_class_distribution_from_masks(data_dir, tiers)
     
     # 2. Calculate overall distribution
     print("\n2. Calculating overall statistics...")
@@ -279,6 +342,93 @@ def main():
             color_map=XBD_COLORS
         )
     
+    # 6. Tile-level statistic visualizations
+    print("\n6. Generating tile-level statistics visualizations...")
+    bg = tile_stats["background_pct"]
+    nb = tile_stats["nonbackground_pct"]
+    bld = tile_stats["building_pct"]
+    dmg = tile_stats["damaged_pct"]
+    dom = tile_stats["dominant_class"]
+    dom_dmg = tile_stats["dominant_damage"]
+    numc = tile_stats["num_classes"]
+    comps = tile_stats["components"]
+
+    plot_histogram(
+        data=bg,
+        title="xBD - Tile Background Percentage",
+        xlabel="Background % (class 0)",
+        output_path=output_figures / "tiles_background_pct.png",
+        bins=50,
+        xlim=(0, 100),
+    )
+
+    plot_histogram(
+        data=nb,
+        title="xBD - Tile Non-Background Percentage",
+        xlabel="Non-Background %",
+        output_path=output_figures / "tiles_nonbackground_pct.png",
+        bins=50,
+        xlim=(0, 100),
+    )
+
+    plot_histogram(
+        data=bld,
+        title="xBD - Tile Building Coverage",
+        xlabel="Building Pixels % (classes 1-4)",
+        output_path=output_figures / "tiles_building_pct.png",
+        bins=50,
+        xlim=(0, 100),
+    )
+
+    plot_histogram(
+        data=dmg,
+        title="xBD - Tile Damaged Coverage",
+        xlabel="Damaged Pixels % (classes 2-4)",
+        output_path=output_figures / "tiles_damaged_pct.png",
+        bins=50,
+        xlim=(0, 100),
+    )
+
+    # Dominant class counts
+    dom_counts = defaultdict(int)
+    for c in dom:
+        dom_counts[int(c)] += 1
+    plot_class_distribution(
+        class_counts=dict(dom_counts),
+        class_names=XBD_CLASS_NAMES,
+        title="xBD - Dominant Class per Tile",
+        output_path=output_figures / "tiles_dominant_class.png",
+    )
+
+    # Dominant damage class counts (1-4)
+    dom_damage_counts = defaultdict(int)
+    for c in dom_dmg:
+        dom_damage_counts[int(c)] += 1
+    plot_class_distribution(
+        class_counts=dict(dom_damage_counts),
+        class_names=XBD_CLASS_NAMES,
+        title="xBD - Dominant Damage Class per Tile",
+        output_path=output_figures / "tiles_dominant_damage_class.png",
+    )
+
+    plot_histogram(
+        data=numc,
+        title="xBD - Number of Unique Classes per Tile",
+        xlabel="Unique Classes",
+        output_path=output_figures / "tiles_unique_classes.png",
+        bins=range(1, max(numc) + 2 if numc else 2),
+        xlim=(0.5, max(numc) + 0.5 if numc else 5.5),
+    )
+
+    plot_histogram(
+        data=comps,
+        title="xBD - Building Instance Count per Tile",
+        xlabel="Connected Components (buildings)",
+        output_path=output_figures / "tiles_building_components.png",
+        bins=50,
+        log_y=True,
+    )
+
     print("\n" + "=" * 70)
     print("xBD Exploration Complete!")
     print("=" * 70)
