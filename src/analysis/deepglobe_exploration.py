@@ -246,30 +246,10 @@ def main():
     
     # 5. Tile-level statistic visualizations
     print("\n5. Generating tile-level statistics visualizations...")
-    bg = tile_stats["background_pct"]
-    nb = tile_stats["nonbackground_pct"]
     dom = tile_stats["dominant_class"]
     numc = tile_stats["num_classes"]
     ent = tile_stats["entropy"]
     div = tile_stats["diversity"]
-
-    plot_histogram(
-        data=bg,
-        title="DeepGlobe - Tile Unknown/Void Percentage",
-        xlabel="Unknown/Void % (class 6)",
-        output_path=output_figures / "tiles_unknown_pct.png",
-        bins=50,
-        xlim=(0, 100),
-    )
-
-    plot_histogram(
-        data=nb,
-        title="DeepGlobe - Tile Non-Unknown Percentage",
-        xlabel="Non-Unknown %",
-        output_path=output_figures / "tiles_nonunknown_pct.png",
-        bins=50,
-        xlim=(0, 100),
-    )
 
     # Dominant class counts
     dom_counts = defaultdict(int)
@@ -282,20 +262,11 @@ def main():
         output_path=output_figures / "tiles_dominant_class.png",
     )
 
-    plot_histogram(
-        data=numc,
-        title="DeepGlobe - Number of Unique Classes per Tile",
-        xlabel="Unique Classes",
-        output_path=output_figures / "tiles_unique_classes_hist.png",
-        bins=range(1, max(numc) + 2 if numc else 2),
-        xlim=(0.5, max(numc) + 0.5 if numc else 7.5),
-    )
-
     # Discrete bar chart for unique-class counts
     unique_counts = defaultdict(int)
     for v in numc:
         unique_counts[int(v)] += 1
-    unique_class_names = {k: str(k) for k in unique_counts.keys()}
+    unique_class_names = {k: f"{k} unique classes" for k in unique_counts.keys()}
     plot_class_distribution(
         class_counts=dict(unique_counts),
         class_names=unique_class_names,
