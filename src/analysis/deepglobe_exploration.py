@@ -91,7 +91,8 @@ def compute_class_distribution_from_masks(mask_dir: Path, splits: List[str]) -> 
 
             # Tile-level stats
             total_pixels = mask.size
-            bg_pixels = dict(zip(unique, counts)).get(0, 0)
+            # Treat Unknown/Void (class 6) as background/ignored pixels
+            bg_pixels = dict(zip(unique, counts)).get(6, 0)
             nb_pixels = total_pixels - bg_pixels
             bg_pct = bg_pixels / total_pixels * 100
             nb_pct = nb_pixels / total_pixels * 100
@@ -254,18 +255,18 @@ def main():
 
     plot_histogram(
         data=bg,
-        title="DeepGlobe - Tile Background Percentage",
-        xlabel="Background % (class 0)",
-        output_path=output_figures / "tiles_background_pct.png",
+        title="DeepGlobe - Tile Unknown/Void Percentage",
+        xlabel="Unknown/Void % (class 6)",
+        output_path=output_figures / "tiles_unknown_pct.png",
         bins=50,
         xlim=(0, 100),
     )
 
     plot_histogram(
         data=nb,
-        title="DeepGlobe - Tile Non-Background Percentage",
-        xlabel="Non-Background %",
-        output_path=output_figures / "tiles_nonbackground_pct.png",
+        title="DeepGlobe - Tile Non-Unknown Percentage",
+        xlabel="Non-Unknown %",
+        output_path=output_figures / "tiles_nonunknown_pct.png",
         bins=50,
         xlim=(0, 100),
     )
@@ -285,9 +286,21 @@ def main():
         data=numc,
         title="DeepGlobe - Number of Unique Classes per Tile",
         xlabel="Unique Classes",
-        output_path=output_figures / "tiles_unique_classes.png",
+        output_path=output_figures / "tiles_unique_classes_hist.png",
         bins=range(1, max(numc) + 2 if numc else 2),
         xlim=(0.5, max(numc) + 0.5 if numc else 7.5),
+    )
+
+    # Discrete bar chart for unique-class counts
+    unique_counts = defaultdict(int)
+    for v in numc:
+        unique_counts[int(v)] += 1
+    unique_class_names = {k: str(k) for k in unique_counts.keys()}
+    plot_class_distribution(
+        class_counts=dict(unique_counts),
+        class_names=unique_class_names,
+        title="DeepGlobe - Unique Classes per Tile (Counts)",
+        output_path=output_figures / "tiles_unique_classes.png",
     )
 
     plot_histogram(
