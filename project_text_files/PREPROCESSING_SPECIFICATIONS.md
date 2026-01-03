@@ -10,8 +10,12 @@ This document defines the automated pipeline for converting raw DeepGlobe and xB
 - **xBD**: $1024 \times 1024$ Pre/Post-disaster RGB image pairs and JSON polygon annotations.
 
 ### Output:
-- Standardized $512 \times 512$ .png patches for images.
-- Standardized $512 \times 512$ 8-bit single-channel .png masks for labels.
+- **DeepGlobe**: Standardized $512 \times 512$ .png patches for images (3-channel RGB).
+- **xBD**: Standardized $512 \times 512$ patches for images:
+  - **6-channel images saved as `.npz`** (NumPy compressed format) - contains pre-disaster RGB (channels 0-2) + post-disaster RGB (channels 3-5)
+  - **Post-disaster visualization PNG** (`*_post.png`) - extracted from channels 3-5 for visualization purposes only
+  - **Rationale**: Standard PNG format cannot store 6 channels (max 4: RGBA), so `.npz` is used to preserve all 6 channels
+- **Masks**: Standardized $512 \times 512$ 8-bit single-channel .png masks for labels (both datasets).
 
 ## 3. Detailed Preprocessing Plan
 

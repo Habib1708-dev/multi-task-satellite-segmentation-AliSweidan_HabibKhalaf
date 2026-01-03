@@ -153,11 +153,23 @@ This document provides a comprehensive overview of the current implementation st
 - **Note**: These files are referenced in architecture but don't exist yet
 
 ### 5. Configuration Management
-- **Status**: Not Started
-- **Required**:
-  - YAML configuration files in `configs/` directory
-  - Hyperparameter definitions (learning rate, batch size, loss weights, etc.)
-- **Note**: `configs/` directory exists but is empty
+- **Status**: Partially Implemented
+- **Completed**:
+  - Base configuration files created (`configs/base_config.yaml` and `configs/base_config.py`)
+  - **Locked Task Contracts**:
+    - xBD input mode: **6-channel concatenate** (pre+post RGB concatenated)
+    - DeepGlobe input: **3-channel RGB**
+    - Tile size: **512×512**
+    - Land Cover classes: **7** (Urban, Agriculture, Range, Forest, Water, Barren, Unknown)
+    - Damage classes: **5** (Background, No Damage, Minor, Major, Destroyed)
+  - **Training Configuration**:
+    - Batch sizes per task (default: 16 each)
+    - Task mixing strategy (alternate/ratio/sequential)
+    - Loss weights (w_lc, w_dmg)
+- **Still Required**:
+  - Training hyperparameters (learning rate, optimizer, scheduler)
+  - Model architecture parameters (encoder depth, decoder configuration)
+  - Data augmentation parameters
 
 ### 6. Main Training Script
 - **Status**: Not Started
@@ -240,10 +252,11 @@ This document provides a comprehensive overview of the current implementation st
    - Metric calculation (IoU, Dice, pixel accuracy)
 
 ### Phase 3: Configuration and Execution
-9. **Create Configuration Files** (`configs/`)
-   - Training hyperparameters
-   - Model architecture parameters
-   - Data paths and splits
+9. **Create Configuration Files** (`configs/`) ✅ **PARTIALLY COMPLETE**
+   - ✅ Base config with locked task/input contracts (tile_size, channels, classes, batch sizes, loss weights)
+   - ⏳ Training hyperparameters (learning rate, optimizer, scheduler)
+   - ⏳ Model architecture parameters (encoder depth, decoder configuration)
+   - ⏳ Data augmentation parameters
 
 10. **Implement Main Script** (`main.py`)
     - Training entry point
@@ -289,7 +302,7 @@ This document provides a comprehensive overview of the current implementation st
 - **Testing Infrastructure**: 100%
 - **Model Architecture**: 0%
 - **Training Infrastructure**: 0%
-- **Configuration Management**: 0%
+- **Configuration Management**: 30% (Base config with locked contracts complete)
 - **Main Execution Script**: 0%
 
 **Overall Project Completion**: ~30-35%
