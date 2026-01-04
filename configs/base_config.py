@@ -101,5 +101,6 @@ BASE_CONFIG = {
     "metadata_path": "data/metadata",
     "deepglobe_metadata": "data/metadata/master_registry.csv",
     "xbd_metadata": "data/metadata/xbd_master_registry.csv",
+    "normalization_stats_path": "data/metadata/normalization_stats.json",
 }
 
