@@ -5,7 +5,9 @@ This module provides functions to retrieve dataset splits based on metadata CSVs
 All split logic is driven by the metadata files, not folder scanning.
 
 DeepGlobe splits: Uses the 'split' column as-is (train, valid, test)
+  - Note: DeepGlobe uses 'valid' (not 'val') for validation split
 xBD splits: train = tier3, validation = hold (tier1 is excluded from training)
+  - Note: xBD uses 'val' (not 'valid') for validation split
 """
 
 import sys
@@ -107,6 +109,8 @@ def get_xbd_split(
     Mapping:
     - 'train' -> tier3
     - 'val' or 'validation' -> hold
+    
+    Note: xBD uses 'val' (not 'valid') to distinguish from DeepGlobe's 'valid'.
     
     Args:
         split_name: One of 'train', 'val', 'validation'
