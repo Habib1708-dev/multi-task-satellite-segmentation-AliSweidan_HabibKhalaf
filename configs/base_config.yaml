@@ -90,11 +90,19 @@ decoder_type: "unet"  # Options: "unet", "fpn", "deeplabv3"
 
 data_root: "data/processed"
 deepglobe_train_path: "data/processed/deepglobe/train"
-xbd_train_path: "data/processed/xbd/tier1"  # Using tier1 for training
-xbd_val_path: "data/processed/xbd/hold"     # Using hold for validation
+xbd_train_path: "data/processed/xbd/tier3"  # Using tier3 for training
+xbd_val_path: "data/processed/xbd/hold"      # Using hold for validation
 
 metadata_path: "data/metadata"
 deepglobe_metadata: "data/metadata/master_registry.csv"
 xbd_metadata: "data/metadata/xbd_master_registry.csv"
 normalization_stats_path: "data/metadata/normalization_stats.json"
+
+# Dataset Split Configuration
+# DeepGlobe: Uses existing split column (train, valid, test) - do not reshuffle
+deepglobe_splits: ["train", "valid", "test"]
+
+# xBD: train = tier3 only, validation = hold, tier1 excluded from training
+xbd_train_tiers: ["tier3"]
+xbd_val_tiers: ["hold"]
 
