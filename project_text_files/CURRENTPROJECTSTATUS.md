@@ -9,7 +9,7 @@ This document provides a comprehensive overview of the current implementation st
 
 ### 1. Data Preprocessing Pipeline
 
-#### 1.1 DeepGlobe Preprocessing (`src/data/preprocess_deepglobe.py`)
+#### 1.1 DeepGlobe Preprocessing (`src/data/preprocessing/preprocess_deepglobe.py`)
 - **Status**: Fully Implemented
 - **Features**:
   - RGB mask to class ID conversion using efficient LUT (Look-Up Table) approach
@@ -19,7 +19,7 @@ This document provides a comprehensive overview of the current implementation st
   - Validation functions for mask correctness
 - **Output**: 512×512 pixel patches with synchronized masks
 
-#### 1.2 xBD Preprocessing (`src/data/preprocess_xbd.py`)
+#### 1.2 xBD Preprocessing (`src/data/preprocessing/preprocess_xbd.py`)
 - **Status**: Fully Implemented
 - **Features**:
   - JSON polygon annotation parsing (WKT format)
@@ -31,13 +31,13 @@ This document provides a comprehensive overview of the current implementation st
 - **Output**: 512×512 pixel patches with damage assessment masks
 
 #### 1.3 Dataset Processing Scripts
-- **DeepGlobe** (`src/data/process_deepglobe_dataset.py`): Complete
+- **DeepGlobe** (`src/data/processing/process_deepglobe_dataset.py`): Complete
   - Multiprocessing support for parallel processing
   - Processes train/valid/test splits
   - Generates comprehensive metadata CSV files
   - **Result**: ~27,550 processed patches in `data/processed/deepglobe/train/`
 
-- **xBD** (`src/data/process_xbd_dataset.py`): Complete
+- **xBD** (`src/data/processing/process_xbd_dataset.py`): Complete
   - Multiprocessing support for parallel processing
   - Processes tier1, tier3, and hold splits
   - Generates metadata with disaster type information
@@ -151,6 +151,7 @@ This document provides a comprehensive overview of the current implementation st
   - `src/data/dataset.py`: Custom PyTorch Dataset classes for multi-task loading
   - `src/data/transforms.py`: Augmentation pipelines (Albumentations)
 - **Note**: These files are referenced in architecture but don't exist yet
+- **Note**: Dataset indexing is available in `src/data/indexing/splits.py`
 
 ### 5. Configuration Management
 - **Status**: Partially Implemented

@@ -15,7 +15,7 @@ import cv2
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
-from src.data.preprocess_xbd import (
+from src.data.preprocessing.preprocess_xbd import (
     process_xbd_image_pair,
     find_xbd_image_pairs,
     rasterize_xbd_mask,

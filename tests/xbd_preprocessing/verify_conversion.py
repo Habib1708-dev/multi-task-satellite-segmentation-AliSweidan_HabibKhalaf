@@ -12,7 +12,7 @@ import json
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
-from src.data.preprocess_xbd import (
+from src.data.preprocessing.preprocess_xbd import (
     rasterize_xbd_mask,
     parse_xbd_json,
     XBD_CLASS_NAMES,

@@ -13,7 +13,10 @@ The project follows a modular object-oriented design to separate data pipelines,
 │   ├── data/               # Data loading and preprocessing logic
 │   │   ├── dataset.py      # Custom PyTorch Dataset classes
 │   │   ├── transforms.py   # Augmentation pipelines (Albumentations)
-│   │   └── preprocessing.py# Scripts for tiling and mask generation
+│   │   ├── preprocessing/    # Preprocessing functions for DeepGlobe and xBD
+│   │   ├── processing/        # Batch processing scripts with multiprocessing
+│   │   ├── indexing/         # Dataset indexing and split logic
+│   │   └── stats/            # Normalization statistics computation
 │   ├── models/             # Architecture definitions
 │   │   ├── encoder.py      # Shared ResNet-based backbone
 │   │   ├── decoders.py     # Task-specific heads (Land Cover, Damage)

@@ -10,7 +10,7 @@ import sys
 # Add project root to path (go up two levels from tests/deepglobe_preprocessing/)
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
-from src.data.preprocess_deepglobe import convert_deepglobe_rgb_to_class_ids, DEEPGLOBE_CLASS_NAMES
+from src.data.preprocessing.preprocess_deepglobe import convert_deepglobe_rgb_to_class_ids, DEEPGLOBE_CLASS_NAMES
 
 
 def verify_rgb_to_class_conversion():

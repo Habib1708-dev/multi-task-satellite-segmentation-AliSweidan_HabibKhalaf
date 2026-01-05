@@ -14,7 +14,7 @@ import cv2
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
-from src.data.preprocess_deepglobe import (
+from src.data.preprocessing.preprocess_deepglobe import (
     tile_deepglobe_image_pair,
     convert_deepglobe_rgb_to_class_ids,
     validate_deepglobe_mask
