@@ -1,3 +1,4 @@
+# src/data/sampling.py
 """
 Sampling strategies for handling class imbalance in xBD dataset.
 
@@ -141,6 +142,7 @@ def load_xbd_registry(registry_path: Optional[Path] = None) -> pd.DataFrame:
 
 def create_xbd_weighted_sampler(
     registry_path: Optional[Path] = None,
+    train_tiers: Optional[List[str]] = None,
     filter_extreme_bg: bool = False,
     extreme_bg_keep_prob: float = 0.15,
     extreme_bg_threshold: float = 0.001,
@@ -155,10 +157,11 @@ def create_xbd_weighted_sampler(
     - Any damage (minor + major + destroyed): weight = 3.0
     - Pure background: weight = 1.0
     
-    Optionally filters extreme background tiles before computing weights.
+    Filters to training tiers (default: tier3) and optionally filters extreme background tiles.
     
     Args:
         registry_path: Path to xbd_master_registry.csv. If None, uses default location.
+        train_tiers: List of tier names to include (default: ['tier3'] for training).
         filter_extreme_bg: If True, apply extreme background filtering (default: False).
         extreme_bg_keep_prob: Probability of keeping extreme background tiles (default: 0.15).
         extreme_bg_threshold: Building ratio threshold for extreme background (default: 0.001).
@@ -173,6 +176,21 @@ def create_xbd_weighted_sampler(
     """
     # Load registry
     df = load_xbd_registry(registry_path)
+    
+    # Filter to training tiers (default: tier3)
+    if train_tiers is None:
+        train_tiers = ['tier3']
+    
+    # Check available tiers before filtering
+    available_tiers = df['tier'].unique().tolist() if 'tier' in df.columns else []
+    
+    df = df[df['tier'].isin(train_tiers)].copy()
+    
+    if len(df) == 0:
+        raise ValueError(
+            f"No samples found in specified tiers: {train_tiers}. "
+            f"Available tiers in registry: {available_tiers}"
+        )
     
     weights = []
     valid_indices = []
@@ -225,6 +243,7 @@ def create_xbd_weighted_sampler(
 
 def get_xbd_sampler(
     registry_path: Optional[Path] = None,
+    train_tiers: Optional[List[str]] = None,
     filter_extreme_bg: bool = False,
     extreme_bg_keep_prob: float = 0.15,
     extreme_bg_threshold: float = 0.001,
@@ -239,6 +258,7 @@ def get_xbd_sampler(
     
     Args:
         registry_path: Path to xbd_master_registry.csv. If None, uses default location.
+        train_tiers: List of tier names to include (default: ['tier3'] for training).
         filter_extreme_bg: If True, apply extreme background filtering (default: False).
         extreme_bg_keep_prob: Probability of keeping extreme background tiles (default: 0.15).
         extreme_bg_threshold: Building ratio threshold for extreme background (default: 0.001).
@@ -251,6 +271,7 @@ def get_xbd_sampler(
     """
     sampler, _ = create_xbd_weighted_sampler(
         registry_path=registry_path,
+        train_tiers=train_tiers,
         filter_extreme_bg=filter_extreme_bg,
         extreme_bg_keep_prob=extreme_bg_keep_prob,
         extreme_bg_threshold=extreme_bg_threshold,

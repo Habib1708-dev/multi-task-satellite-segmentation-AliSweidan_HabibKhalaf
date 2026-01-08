@@ -1,3 +1,4 @@
+# src/utils/metrics.py
 """
 Segmentation metrics for multi-class tasks using confusion matrix accumulation.
 
@@ -381,25 +382,57 @@ class MetricAccumulator:
         Returns:
             Dictionary with task-specific metrics.
         """
+        # Compute directly from accumulated confusion matrix (do not update it)
+        iou_per_class = self.confusion_matrix.compute_iou_per_class()
+        dice_per_class = self.confusion_matrix.compute_dice_per_class()
+        
         if self.task.lower() in ['land_cover', 'deepglobe']:
-            return compute_land_cover_metrics(
-                torch.zeros(1),  # Dummy, we use the accumulated confusion matrix
-                torch.zeros(1),
-                self.num_classes,
-                self.ignore_index,
-                self.confusion_matrix
-            )
+            # Exclude ignore_index from mean computation
+            valid_classes = list(range(self.num_classes))
+            if self.ignore_index is not None and self.ignore_index < self.num_classes:
+                valid_classes.remove(self.ignore_index)
+            
+            valid_iou = iou_per_class[valid_classes]
+            valid_dice = dice_per_class[valid_classes]
+            
+            # Compute mean metrics (excluding ignore_index)
+            mIoU = valid_iou.mean().item()
+            dice_macro = valid_dice.mean().item()
+            pixel_accuracy = self.confusion_matrix.compute_pixel_accuracy()
+            
+            return {
+                'iou_per_class': iou_per_class.cpu().tolist(),
+                'mIoU': mIoU,
+                'dice_macro': dice_macro,
+                'pixel_accuracy': pixel_accuracy,
+            }
         elif self.task.lower() in ['damage', 'xbd']:
-            return compute_damage_metrics(
-                torch.zeros(1),  # Dummy, we use the accumulated confusion matrix
-                torch.zeros(1),
-                self.num_classes,
-                self.confusion_matrix
-            )
+            # Macro metrics (mean across all classes)
+            iou_macro = iou_per_class.mean().item()
+            dice_macro = dice_per_class.mean().item()
+            
+            # Explicit metrics for important classes
+            iou_major = iou_per_class[3].item() if self.num_classes > 3 else 0.0
+            dice_major = dice_per_class[3].item() if self.num_classes > 3 else 0.0
+            iou_destroyed = iou_per_class[4].item() if self.num_classes > 4 else 0.0
+            dice_destroyed = dice_per_class[4].item() if self.num_classes > 4 else 0.0
+            
+            return {
+                'iou_per_class': iou_per_class.cpu().tolist(),
+                'dice_per_class': dice_per_class.cpu().tolist(),
+                'iou_macro': iou_macro,
+                'dice_macro': dice_macro,
+                'iou_major': iou_major,
+                'dice_major': dice_major,
+                'iou_destroyed': iou_destroyed,
+                'dice_destroyed': dice_destroyed,
+            }
         else:
             raise ValueError(f"Unknown task: {self.task}")
     
     def reset(self):
         """Reset accumulated metrics."""
         self.confusion_matrix.reset()
+
+
 
