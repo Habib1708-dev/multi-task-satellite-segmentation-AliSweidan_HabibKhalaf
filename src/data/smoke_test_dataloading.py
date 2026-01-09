@@ -1,3 +1,4 @@
+# src/data/smoke_test_dataloading.py
 """
 Smoke test for end-to-end dataloading pipeline.
 

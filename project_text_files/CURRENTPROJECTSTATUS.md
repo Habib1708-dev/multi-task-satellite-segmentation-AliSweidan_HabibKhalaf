@@ -117,6 +117,89 @@ This document provides a comprehensive overview of the current implementation st
   - `verify_conversion.py`: Verifies rasterization correctness
   - `verify_rasterization_correctness.py`: Detailed rasterization validation
 
+#### 3.3 Data Loading Smoke Test (`src/data/smoke_test_dataloading.py`)
+- **Status**: Complete
+- **Features**:
+  - End-to-end dataloading verification for both datasets
+  - Shape and dtype assertions (DeepGlobe: [3,512,512] float32, [512,512] int64; xBD: [6,512,512] float32, [512,512] int64)
+  - Class range validation (DeepGlobe: 0-6, xBD: 0-4)
+  - Summary statistics (image min/max/mean, unique mask values)
+  - Warning for class 6 (Unknown/Void) dominance in DeepGlobe
+  - Metadata-driven sample loading (no folder scanning)
+
+### 4. Normalization Statistics
+- **Status**: Complete
+- **File**: `data/metadata/normalization_stats.json`
+- **Computed From**:
+  - DeepGlobe train split (3-channel RGB)
+  - xBD tier3 split (6-channel pre+post concatenated)
+- **Statistics**:
+  - DeepGlobe mean/std per channel
+  - xBD mean/std for all 6 channels, plus separate pre/post statistics
+- **Usage**: Integrated into transforms via `src/data/transforms/transforms.py`
+
+### 5. Data Transforms and Augmentations
+- **Status**: Complete
+- **File**: `src/data/transforms/transforms.py`
+- **Features**:
+  - **DeepGlobe Training Transforms**:
+    - Geometric: HorizontalFlip, VerticalFlip, RandomRotate90 (all p=0.5)
+    - Photometric: RandomBrightnessContrast (0.10 limit, p=0.20), GaussNoise (var_limit 0-10, p=0.10)
+    - Normalization using precomputed statistics
+    - ToTensorV2() conversion
+  - **xBD Training Transforms**:
+    - Geometric: HorizontalFlip, VerticalFlip, RandomRotate90 (all p=0.5)
+    - Photometric: RandomBrightnessContrast (0.07 limit, p=0.15) applied to all 6 channels
+    - Normalization using 6-channel statistics
+    - ToTensorV2() conversion
+  - **Validation Transforms**: Normalization + ToTensor only (no augmentation)
+  - **Mask-Safe**: All geometric transforms use nearest-neighbor interpolation for masks
+- **Helper Functions**:
+  - `get_train_transforms(task)`: Returns training transforms for specified task
+  - `get_val_transforms(task)`: Returns validation transforms for specified task
+
+### 6. Sampling Strategy for Class Imbalance
+- **Status**: Complete
+- **File**: `src/data/sampling.py`
+- **Features**:
+  - **WeightedRandomSampler** for xBD based on damage severity:
+    - Severe damage (major + destroyed): weight = 6.0
+    - Any damage (minor + major + destroyed): weight = 3.0
+    - Pure background: weight = 1.0
+  - **Metadata-Driven**: Uses `pixel_distribution` from xbd_master_registry.csv
+  - **Tier Filtering**: Automatically filters to tier3 (training tier) only
+  - **Optional Extreme Background Filter**: Keep probability 0.15 for tiles with <0.1% building pixels
+  - **Functions**:
+    - `create_xbd_weighted_sampler()`: Returns sampler and valid indices
+    - `get_xbd_sampler()`: Convenience function returning only sampler
+
+### 7. Metrics and Evaluation
+- **Status**: Complete
+- **File**: `src/utils/metrics.py`
+- **Features**:
+  - **ConfusionMatrix Class**: Efficient batch-wise accumulation for stable metric computation
+  - **Land Cover (DeepGlobe) Metrics**:
+    - Per-class IoU
+    - mIoU (excluding ignore_index=6)
+    - Dice macro (excluding ignore_index=6)
+    - Pixel accuracy
+  - **Damage (xBD) Metrics**:
+    - Per-class IoU and Dice
+    - Macro IoU and macro Dice
+    - Explicit metrics for class 3 (Major) and class 4 (Destroyed)
+  - **MetricAccumulator Class**: Accumulates metrics across batches for evaluation
+  - **Helper Functions**: `get_predicted_classes()`, `compute_metrics_batch()`
+
+### 8. Dataset Indexing and Splits
+- **Status**: Complete
+- **File**: `src/data/indexing/splits.py`
+- **Features**:
+  - Metadata-driven split logic (no folder scanning)
+  - DeepGlobe: Uses `split` column (train/valid/test)
+  - xBD: Maps train→tier3, val→hold
+  - File path verification
+  - Split summary and overlap checking utilities
+
 ---
 
 ## Not Yet Implemented
@@ -145,13 +228,15 @@ This document provides a comprehensive overview of the current implementation st
   - Combined loss: $L = w_1 L_{lc} + w_2 L_{dmg}$
 - **Note**: Directory exists but is empty
 
-### 4. Data Loading
+### 4. Data Loading (Dataset Classes)
 - **Status**: Not Started
 - **Required Components**:
   - `src/data/dataset.py`: Custom PyTorch Dataset classes for multi-task loading
-  - `src/data/transforms.py`: Augmentation pipelines (Albumentations)
-- **Note**: These files are referenced in architecture but don't exist yet
+  - Support for loading DeepGlobe (3-channel PNG) and xBD (6-channel NPZ) images
+  - Integration with transforms and sampling strategies
+- **Note**: Transforms are complete in `src/data/transforms/transforms.py`
 - **Note**: Dataset indexing is available in `src/data/indexing/splits.py`
+- **Note**: Sampling strategy is available in `src/data/sampling.py`
 
 ### 5. Configuration Management
 - **Status**: Partially Implemented
@@ -179,11 +264,15 @@ This document provides a comprehensive overview of the current implementation st
   - Currently exists but is empty
 
 ### 7. Utility Functions
-- **Status**: Not Started
-- **Required**:
-  - `src/utils/`: Helper functions for metrics and visualization
-  - Evaluation metrics (IoU, Dice score, pixel accuracy, etc.)
-- **Note**: Directory exists but is empty
+- **Status**: Partially Complete
+- **Completed**:
+  - `src/utils/metrics.py`: Complete metrics implementation (IoU, Dice, pixel accuracy)
+  - ConfusionMatrix and MetricAccumulator classes
+  - Task-specific metric computation (Land Cover and Damage)
+- **Still Required**:
+  - Visualization helpers for training/inference
+  - Model checkpointing utilities
+  - Additional utility functions as needed
 
 ---
 
@@ -235,13 +324,15 @@ This document provides a comprehensive overview of the current implementation st
    - Focal loss for class imbalance
    - Multi-task loss combination
 
-5. **Create Dataset Classes** (`src/data/dataset.py`)
+5. **Create Dataset Classes** (`src/data/dataset.py`) ⏳ **IN PROGRESS**
    - Multi-task dataset loader
    - Support for alternating batches
+   - Integration with existing transforms and sampling
 
-6. **Implement Data Transforms** (`src/data/transforms.py`)
-   - Albumentations augmentation pipeline
-   - Normalization transforms
+6. **Implement Data Transforms** (`src/data/transforms.py`) ✅ **COMPLETE**
+   - ✅ Albumentations augmentation pipeline
+   - ✅ Normalization transforms
+   - ✅ Task-specific transforms (DeepGlobe and xBD)
 
 7. **Build Training Engine** (`src/engine/trainer.py`)
    - Alternating batch optimization
@@ -251,6 +342,7 @@ This document provides a comprehensive overview of the current implementation st
 8. **Build Evaluation Engine** (`src/engine/evaluator.py`)
    - Validation loop
    - Metric calculation (IoU, Dice, pixel accuracy)
+   - Note: Metrics infrastructure is complete in `src/utils/metrics.py`
 
 ### Phase 3: Configuration and Execution
 9. **Create Configuration Files** (`configs/`) ✅ **PARTIALLY COMPLETE**
@@ -264,10 +356,10 @@ This document provides a comprehensive overview of the current implementation st
     - Inference entry point
     - Command-line argument parsing
 
-11. **Add Utility Functions** (`src/utils/`)
-    - Evaluation metrics
-    - Visualization helpers
-    - Model checkpointing utilities
+11. **Add Utility Functions** (`src/utils/`) ✅ **PARTIALLY COMPLETE**
+    - ✅ Evaluation metrics (IoU, Dice, pixel accuracy, confusion matrix)
+    - ⏳ Visualization helpers
+    - ⏳ Model checkpointing utilities
 
 ---
 
@@ -275,6 +367,7 @@ This document provides a comprehensive overview of the current implementation st
 
 - **ARCHITECTURE.md**: Complete - Defines project structure and component descriptions
 - **PREPROCESSING_SPECIFICATIONS.md**: Complete - Detailed preprocessing requirements
+- **MODEL_ARCHITECTURE.md**: Complete - Comprehensive architecture and training plan documentation
 - **CURRENTPROJECTSTATUS.md**: This document
 - **XBD_PREPROCESSING_STRATEGY.md**: Exists but appears empty
 
@@ -290,9 +383,12 @@ This document provides a comprehensive overview of the current implementation st
 
 ### Known Considerations
 - **Class Imbalance**: xBD dataset has severe class imbalance (Destroyed buildings < 5% of pixels)
+  - **Mitigation**: WeightedRandomSampler implemented with damage-based weighting (weights: 6.0 for severe, 3.0 for any damage, 1.0 for background)
 - **Coordinate Alignment**: xBD pre/post images need alignment verification (AROSICS library recommended)
 - **Memory Efficiency**: All images stored as uint8, normalized to float32 at runtime
 - **Disk Space**: 600GB limit constraint - processed data optimized for storage
+- **Mask Safety**: All geometric augmentations use nearest-neighbor interpolation to prevent mask artifacts
+- **Normalization**: Per-dataset normalization using precomputed statistics from training splits only
 
 ---
 
@@ -301,15 +397,21 @@ This document provides a comprehensive overview of the current implementation st
 - **Data Preprocessing**: 100%
 - **Data Analysis**: 100%
 - **Testing Infrastructure**: 100%
+- **Data Pipeline** (transforms, sampling, indexing): 100%
+- **Metrics & Evaluation**: 100%
+- **Normalization Statistics**: 100%
 - **Model Architecture**: 0%
 - **Training Infrastructure**: 0%
+- **Loss Functions**: 0%
+- **Dataset Classes**: 0%
 - **Configuration Management**: 30% (Base config with locked contracts complete)
 - **Main Execution Script**: 0%
+- **Utility Functions**: 60% (Metrics complete, visualization/checkpointing pending)
 
-**Overall Project Completion**: ~30-35%
+**Overall Project Completion**: ~55-60%
 
 ---
 
-*Last Updated: Based on current codebase exploration*
+*Last Updated: December 2024 - Reflects completion of data pipeline, transforms, sampling, and metrics*
 *Next Review: After model architecture implementation*
 
