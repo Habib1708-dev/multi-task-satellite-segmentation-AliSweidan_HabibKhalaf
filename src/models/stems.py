@@ -21,7 +21,7 @@ class StemA(nn.Module):
     
     def __init__(self):
         super().__init__()
-        self.conv = nn.Conv2d(3, 64, kernel_size=3, padding=1)
+        self.conv = nn.Conv2d(3, 64, kernel_size=3, padding=1, bias=False)
         self.bn = nn.BatchNorm2d(64)
         self.relu = nn.ReLU(inplace=True)
     
@@ -34,6 +34,7 @@ class StemA(nn.Module):
         Returns:
             Feature map of shape [B, 64, H, W]
         """
+        assert x.shape[1] == 3, f"StemA expects 3-channel input, got {x.shape[1]} channels"
         x = self.conv(x)
         x = self.bn(x)
         x = self.relu(x)
@@ -52,7 +53,7 @@ class StemB(nn.Module):
     
     def __init__(self):
         super().__init__()
-        self.conv = nn.Conv2d(6, 64, kernel_size=3, padding=1)
+        self.conv = nn.Conv2d(6, 64, kernel_size=3, padding=1, bias=False)
         self.bn = nn.BatchNorm2d(64)
         self.relu = nn.ReLU(inplace=True)
     
@@ -65,6 +66,7 @@ class StemB(nn.Module):
         Returns:
             Feature map of shape [B, 64, H, W]
         """
+        assert x.shape[1] == 6, f"StemB expects 6-channel input, got {x.shape[1]} channels"
         x = self.conv(x)
         x = self.bn(x)
         x = self.relu(x)
@@ -78,9 +80,14 @@ def test_stems():
     height = 512
     width = 512
     
+    # Detect device (CPU/GPU)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Running tests on device: {device}")
+    
     # Test StemA (3-channel input)
-    stem_a = StemA()
-    x_a = torch.randn(batch_size, 3, height, width)
+    stem_a = StemA().to(device)
+    stem_a.eval()
+    x_a = torch.randn(batch_size, 3, height, width, device=device)
     out_a = stem_a(x_a)
     
     expected_shape = (batch_size, 64, height, width)
@@ -90,8 +97,9 @@ def test_stems():
     print(f"✓ StemA test passed: input {x_a.shape} -> output {out_a.shape}")
     
     # Test StemB (6-channel input)
-    stem_b = StemB()
-    x_b = torch.randn(batch_size, 6, height, width)
+    stem_b = StemB().to(device)
+    stem_b.eval()
+    x_b = torch.randn(batch_size, 6, height, width, device=device)
     out_b = stem_b(x_b)
     
     assert out_b.shape == expected_shape, (
