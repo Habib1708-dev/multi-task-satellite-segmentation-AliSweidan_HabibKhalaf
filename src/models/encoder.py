@@ -41,10 +41,16 @@ class EncoderResNet50(nn.Module):
         self.layer3 = resnet.layer3  # 1024 channels
         self.layer4 = resnet.layer4  # 2048 channels
         
-        # We need to add a maxpool to match the expected c1 output
-        # ResNet50's original stem has: conv(7x7, stride=2) -> bn -> relu -> maxpool(3x3, stride=2)
-        # This reduces spatial size by 4x. Since our stem outputs [B,64,H,W],
-        # we need to add maxpool to get to H/4 x W/4 for c1
+        # We need two downsampling operations to match ResNet50's 4× reduction
+        # ResNet50's original stem: conv(7x7, stride=2) -> bn -> relu -> maxpool(3x3, stride=2)
+        # Since our stems output [B,64,H,W] with stride=1, we need:
+        # 1. stride-2 conv (H -> H/2)
+        # 2. stride-2 maxpool (H/2 -> H/4)
+        self.down1 = nn.Sequential(
+            nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True)
+        )
         self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         
         # Channel dimensions for reference
@@ -70,8 +76,9 @@ class EncoderResNet50(nn.Module):
         assert x.dim() == 4, f"Expected 4D input [B, C, H, W], got {x.dim()}D"
         assert x.shape[1] == 64, f"Expected 64 input channels, got {x.shape[1]}"
         
-        # c1: After maxpool (H/4 x W/4, 64 channels)
-        c1 = self.maxpool(x)  # [B, 64, H/4, W/4]
+        # c1: After down1 + maxpool (H/4 x W/4, 64 channels)
+        x = self.down1(x)      # [B, 64, H/2, W/2] (512 -> 256)
+        c1 = self.maxpool(x)   # [B, 64, H/4, W/4] (256 -> 128)
         
         # c2: After layer1 (H/4 x W/4, 256 channels)
         c2 = self.layer1(c1)  # [B, 256, H/4, W/4]
