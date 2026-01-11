@@ -49,12 +49,18 @@ def create_xbd_weights_from_dataframe(df) -> torch.Tensor:
                 weight = 1.0
             else:
                 pixel_dist = parse_pixel_distribution(pixel_dist_str)
-                # Compute ratios
-                damage_ratio, severe_ratio, _ = compute_damage_ratios(pixel_dist)
-                # Compute weight
-                weight = compute_sample_weight(damage_ratio, severe_ratio)
-        except (ValueError, KeyError, TypeError) as e:
-            # Fallback to default weight if parsing fails
+                # Check if parsed dict is empty (prevents division by zero in compute_damage_ratios)
+                if not pixel_dist:
+                    # Empty dict means no pixel data - use default weight
+                    weight = 1.0
+                else:
+                    # Compute ratios
+                    damage_ratio, severe_ratio, _ = compute_damage_ratios(pixel_dist)
+                    # Compute weight
+                    weight = compute_sample_weight(damage_ratio, severe_ratio)
+        except Exception:
+            # Catch all exceptions (ValueError, KeyError, TypeError, AttributeError, etc.)
+            # Fallback to default weight if anything fails
             weight = 1.0
         
         weights.append(weight)
@@ -76,7 +82,10 @@ def create_dataloaders(
         num_workers: Number of worker processes
         deepglobe_metadata_path: Optional path to DeepGlobe metadata CSV
         xbd_metadata_path: Optional path to xBD metadata CSV
-        seed: Random seed for reproducibility
+        seed: Random seed for reproducibility. If None, no deterministic seeding.
+            Note: Even with seed set, WeightedRandomSampler + multi-worker + Albumentations
+            transforms may still have slight variations due to OpenCV internals and GPU operations.
+            Expect approximate reproducibility, not bit-identical runs.
     
     Returns:
         Tuple of (dg_train, dg_val, xbd_train, xbd_val) DataLoaders

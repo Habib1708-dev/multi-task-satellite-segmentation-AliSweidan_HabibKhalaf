@@ -136,6 +136,8 @@ def get_xbd_train_transforms() -> A.Compose:
         ),
         
         # Normalization using saved statistics (6-channel mean/std)
+        # Note: xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
+        # corresponding to [pre_R, pre_G, pre_B, post_R, post_G, post_B]
         A.Normalize(
             mean=xbd_stats['mean'],
             std=xbd_stats['std'],
@@ -160,6 +162,9 @@ def get_xbd_val_transforms() -> A.Compose:
     xbd_stats = stats['xbd']
     
     return A.Compose([
+        # Normalization using saved statistics (6-channel mean/std)
+        # Note: xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
+        # corresponding to [pre_R, pre_G, pre_B, post_R, post_G, post_B]
         A.Normalize(
             mean=xbd_stats['mean'],
             std=xbd_stats['std'],
