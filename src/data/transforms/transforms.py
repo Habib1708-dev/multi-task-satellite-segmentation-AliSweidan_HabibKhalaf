@@ -44,6 +44,20 @@ def load_normalization_stats() -> Dict[str, Any]:
     with open(stats_path, 'r') as f:
         stats = json.load(f)
     
+    # Validate DeepGlobe stats have 3 channels
+    if 'deepglobe' in stats:
+        dg_stats = stats['deepglobe']
+        if 'mean' in dg_stats and len(dg_stats['mean']) != 3:
+            raise ValueError(
+                f"DeepGlobe normalization mean must have 3 values (got {len(dg_stats['mean'])}). "
+                f"Expected: [R, G, B]"
+            )
+        if 'std' in dg_stats and len(dg_stats['std']) != 3:
+            raise ValueError(
+                f"DeepGlobe normalization std must have 3 values (got {len(dg_stats['std'])}). "
+                f"Expected: [R, G, B]"
+            )
+    
     # Validate xBD stats have 6 channels
     if 'xbd' in stats:
         xbd_stats = stats['xbd']
