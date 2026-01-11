@@ -66,19 +66,22 @@ class MultiTaskSegmentationModel(nn.Module):
         """
         task_lower = task.lower()
         
+        # Store target size from input (H, W)
+        target_size = (x.shape[2], x.shape[3])
+        
         if task_lower == 'deepglobe':
             # DeepGlobe path: StemA → Encoder → Decoder → HeadA
             x = self.stem_a(x)  # [B, 3, H, W] → [B, 64, H, W]
-            features = self.encoder(x)  # → dict with ['c1', 'c2', 'c3', 'c4', 'c5']
-            decoder_out = self.decoder(features)  # → [B, 64, H, W]
+            features = self.encoder(x)  # → dict with ['c1', 'c2', 'c3', 'c4', 'c5', 'input_hw']
+            decoder_out = self.decoder(features, target_size=target_size)  # → [B, 64, H, W]
             logits = self.head_a(decoder_out)  # → [B, 7, H, W]
             return logits
         
         elif task_lower == 'xbd':
             # xBD path: StemB → Encoder → Decoder → HeadB
             x = self.stem_b(x)  # [B, 6, H, W] → [B, 64, H, W]
-            features = self.encoder(x)  # → dict with ['c1', 'c2', 'c3', 'c4', 'c5']
-            decoder_out = self.decoder(features)  # → [B, 64, H, W]
+            features = self.encoder(x)  # → dict with ['c1', 'c2', 'c3', 'c4', 'c5', 'input_hw']
+            decoder_out = self.decoder(features, target_size=target_size)  # → [B, 64, H, W]
             logits = self.head_b(decoder_out)  # → [B, 5, H, W]
             return logits
         
@@ -94,6 +97,28 @@ def test_multi_task_model():
     print(f"Running multi-task model tests on device: {device}")
     
     batch_size = 2
+    
+    # Test with 512×512 input
+    print("\n=== Testing with 512×512 input ===")
+    test_size_512(batch_size, device)
+    
+    # Test with 256×256 input
+    print("\n=== Testing with 256×256 input ===")
+    test_size_256(batch_size, device)
+    
+    # Test case-insensitive task names
+    print("\n=== Testing case-insensitive task names ===")
+    test_case_insensitive(batch_size, device)
+    
+    # Test invalid task
+    print("\n=== Testing invalid task ===")
+    test_invalid_task(batch_size, device)
+    
+    print("\nAll multi-task model tests passed! ✓")
+
+
+def test_size_512(batch_size: int, device: torch.device):
+    """Test model with 512×512 input size."""
     height = 512
     width = 512
     
@@ -102,7 +127,6 @@ def test_multi_task_model():
     model.eval()
     
     # Test DeepGlobe forward pass
-    print("\n=== Testing DeepGlobe task ===")
     x_deepglobe = torch.randn(batch_size, 3, height, width, device=device)
     
     with torch.no_grad():
@@ -115,7 +139,6 @@ def test_multi_task_model():
         print(f"✓ DeepGlobe forward pass: input {x_deepglobe.shape} → output {logits_deepglobe.shape}")
     
     # Test xBD forward pass
-    print("\n=== Testing xBD task ===")
     x_xbd = torch.randn(batch_size, 6, height, width, device=device)
     
     with torch.no_grad():
@@ -126,9 +149,53 @@ def test_multi_task_model():
             f"got {logits_xbd.shape}"
         )
         print(f"✓ xBD forward pass: input {x_xbd.shape} → output {logits_xbd.shape}")
+
+
+def test_size_256(batch_size: int, device: torch.device):
+    """Test model with 256×256 input size."""
+    height = 256
+    width = 256
     
-    # Test case-insensitive task names
-    print("\n=== Testing case-insensitive task names ===")
+    # Initialize model
+    model = MultiTaskSegmentationModel(encoder_pretrained=False).to(device)
+    model.eval()
+    
+    # Test DeepGlobe forward pass
+    x_deepglobe = torch.randn(batch_size, 3, height, width, device=device)
+    
+    with torch.no_grad():
+        logits_deepglobe = model.forward('deepglobe', x_deepglobe)
+        expected_shape = (batch_size, 7, height, width)
+        assert logits_deepglobe.shape == expected_shape, (
+            f"DeepGlobe output shape mismatch: expected {expected_shape}, "
+            f"got {logits_deepglobe.shape}"
+        )
+        print(f"✓ DeepGlobe forward pass: input {x_deepglobe.shape} → output {logits_deepglobe.shape}")
+    
+    # Test xBD forward pass
+    x_xbd = torch.randn(batch_size, 6, height, width, device=device)
+    
+    with torch.no_grad():
+        logits_xbd = model.forward('xbd', x_xbd)
+        expected_shape = (batch_size, 5, height, width)
+        assert logits_xbd.shape == expected_shape, (
+            f"xBD output shape mismatch: expected {expected_shape}, "
+            f"got {logits_xbd.shape}"
+        )
+        print(f"✓ xBD forward pass: input {x_xbd.shape} → output {logits_xbd.shape}")
+
+
+def test_case_insensitive(batch_size: int, device: torch.device):
+    """Test case-insensitive task names."""
+    height = 512
+    width = 512
+    
+    model = MultiTaskSegmentationModel(encoder_pretrained=False).to(device)
+    model.eval()
+    
+    x_deepglobe = torch.randn(batch_size, 3, height, width, device=device)
+    x_xbd = torch.randn(batch_size, 6, height, width, device=device)
+    
     with torch.no_grad():
         logits_dg_upper = model.forward('DEEPGLOBE', x_deepglobe)
         assert logits_dg_upper.shape == (batch_size, 7, height, width)
@@ -137,16 +204,23 @@ def test_multi_task_model():
         logits_xbd_mixed = model.forward('XbD', x_xbd)
         assert logits_xbd_mixed.shape == (batch_size, 5, height, width)
         print(f"✓ 'XbD' (mixed case) works: {logits_xbd_mixed.shape}")
+
+
+def test_invalid_task(batch_size: int, device: torch.device):
+    """Test invalid task handling."""
+    height = 512
+    width = 512
     
-    # Test invalid task
-    print("\n=== Testing invalid task ===")
+    model = MultiTaskSegmentationModel(encoder_pretrained=False).to(device)
+    model.eval()
+    
+    x_deepglobe = torch.randn(batch_size, 3, height, width, device=device)
+    
     try:
         model.forward('invalid_task', x_deepglobe)
         assert False, "Expected ValueError for invalid task"
     except ValueError as e:
         print(f"✓ Invalid task correctly raises ValueError: {e}")
-    
-    print("\nAll multi-task model tests passed! ✓")
 
 
 if __name__ == "__main__":

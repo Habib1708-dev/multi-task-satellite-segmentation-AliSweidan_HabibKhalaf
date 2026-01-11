@@ -2,7 +2,7 @@
 
 from .decoders import UNetResNet50Decoder, SegHead, HeadA, HeadB
 from .encoder import EncoderResNet50
-from .multi_task_model import MultiTaskSegmentationModel
+from .model import MultiTaskSegmentationModel
 from .stems import StemA, StemB
 
 __all__ = [
