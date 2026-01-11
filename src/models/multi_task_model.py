@@ -1,0 +1,154 @@
+"""Multi-task segmentation model for DeepGlobe and xBD datasets.
+
+Architecture:
+- DeepGlobe (3ch): StemA → shared ResNet50 encoder → UNetResNet50Decoder + HeadA (7 classes)
+- xBD (6ch): StemB → shared ResNet50 encoder → UNetResNet50Decoder + HeadB (5 classes)
+"""
+
+import torch
+import torch.nn as nn
+
+from .decoders import UNetResNet50Decoder, HeadA, HeadB
+from .encoder import EncoderResNet50
+from .stems import StemA, StemB
+
+
+class MultiTaskSegmentationModel(nn.Module):
+    """Multi-task segmentation model for DeepGlobe and xBD tasks.
+    
+    Supports two tasks:
+    - 'deepglobe': 3-channel RGB input → 7-class logits
+    - 'xbd': 6-channel pre+post input → 5-class logits
+    
+    Both tasks share the same ResNet50 encoder and U-Net decoder,
+    but use task-specific stems and heads.
+    """
+    
+    def __init__(self, encoder_pretrained: bool = True, decoder_num_groups: int = 32):
+        """Initialize multi-task segmentation model.
+        
+        Args:
+            encoder_pretrained: If True, load ImageNet pretrained weights for encoder.
+            decoder_num_groups: Number of groups for GroupNorm in decoder (default: 32).
+        """
+        super().__init__()
+        
+        # Task-specific input stems
+        self.stem_a = StemA()  # DeepGlobe: 3ch → 64ch
+        self.stem_b = StemB()   # xBD: 6ch → 64ch
+        
+        # Shared encoder
+        self.encoder = EncoderResNet50(pretrained=encoder_pretrained)
+        
+        # Shared decoder
+        self.decoder = UNetResNet50Decoder(num_groups=decoder_num_groups)
+        
+        # Task-specific heads
+        self.head_a = HeadA()  # DeepGlobe: 64ch → 7ch
+        self.head_b = HeadB()  # xBD: 64ch → 5ch
+    
+    def forward(self, task: str, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass through the multi-task model.
+        
+        Args:
+            task: Task identifier, either 'deepglobe' or 'xbd' (case-insensitive)
+            x: Input tensor
+                - For 'deepglobe': shape [B, 3, H, W]
+                - For 'xbd': shape [B, 6, H, W]
+        
+        Returns:
+            Logits tensor
+                - For 'deepglobe': shape [B, 7, H, W]
+                - For 'xbd': shape [B, 5, H, W]
+        
+        Raises:
+            ValueError: If task is not 'deepglobe' or 'xbd'.
+        """
+        task_lower = task.lower()
+        
+        if task_lower == 'deepglobe':
+            # DeepGlobe path: StemA → Encoder → Decoder → HeadA
+            x = self.stem_a(x)  # [B, 3, H, W] → [B, 64, H, W]
+            features = self.encoder(x)  # → dict with ['c1', 'c2', 'c3', 'c4', 'c5']
+            decoder_out = self.decoder(features)  # → [B, 64, H, W]
+            logits = self.head_a(decoder_out)  # → [B, 7, H, W]
+            return logits
+        
+        elif task_lower == 'xbd':
+            # xBD path: StemB → Encoder → Decoder → HeadB
+            x = self.stem_b(x)  # [B, 6, H, W] → [B, 64, H, W]
+            features = self.encoder(x)  # → dict with ['c1', 'c2', 'c3', 'c4', 'c5']
+            decoder_out = self.decoder(features)  # → [B, 64, H, W]
+            logits = self.head_b(decoder_out)  # → [B, 5, H, W]
+            return logits
+        
+        else:
+            raise ValueError(
+                f"Invalid task '{task}'. Expected 'deepglobe' or 'xbd' (case-insensitive)."
+            )
+
+
+def test_multi_task_model():
+    """Test function to verify multi-task model forward passes."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Running multi-task model tests on device: {device}")
+    
+    batch_size = 2
+    height = 512
+    width = 512
+    
+    # Initialize model
+    model = MultiTaskSegmentationModel(encoder_pretrained=False).to(device)
+    model.eval()
+    
+    # Test DeepGlobe forward pass
+    print("\n=== Testing DeepGlobe task ===")
+    x_deepglobe = torch.randn(batch_size, 3, height, width, device=device)
+    
+    with torch.no_grad():
+        logits_deepglobe = model.forward('deepglobe', x_deepglobe)
+        expected_shape = (batch_size, 7, height, width)
+        assert logits_deepglobe.shape == expected_shape, (
+            f"DeepGlobe output shape mismatch: expected {expected_shape}, "
+            f"got {logits_deepglobe.shape}"
+        )
+        print(f"✓ DeepGlobe forward pass: input {x_deepglobe.shape} → output {logits_deepglobe.shape}")
+    
+    # Test xBD forward pass
+    print("\n=== Testing xBD task ===")
+    x_xbd = torch.randn(batch_size, 6, height, width, device=device)
+    
+    with torch.no_grad():
+        logits_xbd = model.forward('xbd', x_xbd)
+        expected_shape = (batch_size, 5, height, width)
+        assert logits_xbd.shape == expected_shape, (
+            f"xBD output shape mismatch: expected {expected_shape}, "
+            f"got {logits_xbd.shape}"
+        )
+        print(f"✓ xBD forward pass: input {x_xbd.shape} → output {logits_xbd.shape}")
+    
+    # Test case-insensitive task names
+    print("\n=== Testing case-insensitive task names ===")
+    with torch.no_grad():
+        logits_dg_upper = model.forward('DEEPGLOBE', x_deepglobe)
+        assert logits_dg_upper.shape == (batch_size, 7, height, width)
+        print(f"✓ 'DEEPGLOBE' (uppercase) works: {logits_dg_upper.shape}")
+        
+        logits_xbd_mixed = model.forward('XbD', x_xbd)
+        assert logits_xbd_mixed.shape == (batch_size, 5, height, width)
+        print(f"✓ 'XbD' (mixed case) works: {logits_xbd_mixed.shape}")
+    
+    # Test invalid task
+    print("\n=== Testing invalid task ===")
+    try:
+        model.forward('invalid_task', x_deepglobe)
+        assert False, "Expected ValueError for invalid task"
+    except ValueError as e:
+        print(f"✓ Invalid task correctly raises ValueError: {e}")
+    
+    print("\nAll multi-task model tests passed! ✓")
+
+
+if __name__ == "__main__":
+    test_multi_task_model()
+
