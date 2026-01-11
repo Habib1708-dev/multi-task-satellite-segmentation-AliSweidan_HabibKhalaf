@@ -30,7 +30,7 @@ def load_normalization_stats() -> Dict[str, Any]:
     
     Raises:
         FileNotFoundError: If normalization_stats.json is not found.
-        ValueError: If xBD stats don't have 6 channels for mean/std.
+        ValueError: If DeepGlobe stats don't have 3 channels or xBD stats don't have 6 channels for mean/std.
     """
     # Path resolution: from src/data/transforms/transforms.py to root/data/metadata/normalization_stats.json
     stats_path = Path(__file__).parent.parent.parent.parent / "data" / "metadata" / "normalization_stats.json"
