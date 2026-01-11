@@ -97,12 +97,13 @@ class XBDDataset(Dataset):
         
         # Load 6-channel image from .npz
         if image_path.suffix == '.npz':
-            image_data = np.load(image_path)
-            # Assume key is 'image' or first array
-            if 'image' in image_data:
-                image = image_data['image']
-            else:
-                image = image_data[image_data.files[0]]
+            # Use context manager to safely close file handle
+            with np.load(image_path) as image_data:
+                # Assume key is 'image' or first array
+                if 'image' in image_data:
+                    image = image_data['image']
+                else:
+                    image = image_data[image_data.files[0]]
             
             # Handle dtype conversion properly (avoid data corruption)
             if image.dtype == np.float32 or image.dtype == np.float64:
