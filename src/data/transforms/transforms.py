@@ -44,6 +44,14 @@ def load_normalization_stats() -> Dict[str, Any]:
     with open(stats_path, 'r') as f:
         stats = json.load(f)
     
+    # Fail fast if required keys are missing
+    required = ["deepglobe", "xbd"]
+    missing = [k for k in required if k not in stats]
+    if missing:
+        raise ValueError(
+            f"Missing keys in normalization_stats.json: {missing}. Expected {required}."
+        )
+    
     # Validate DeepGlobe stats have 3 channels
     if 'deepglobe' in stats:
         dg_stats = stats['deepglobe']
