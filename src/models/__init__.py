@@ -1,12 +1,11 @@
 """Model architecture components for multi-task satellite segmentation."""
 
-from .decoders import DecoderA, DecoderB, HeadA, HeadB
+from .decoders import UNetResNet50Decoder, HeadA, HeadB
 from .encoder import EncoderResNet50
 from .stems import StemA, StemB
 
 __all__ = [
-    'DecoderA',
-    'DecoderB',
+    'UNetResNet50Decoder',
     'HeadA',
     'HeadB',
     'EncoderResNet50',
