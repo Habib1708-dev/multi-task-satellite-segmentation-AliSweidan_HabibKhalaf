@@ -15,19 +15,23 @@ def safe_group_norm_groups(num_groups: int, num_channels: int) -> int:
     """Compute safe number of groups for GroupNorm.
     
     Ensures num_channels % groups == 0 by reducing groups if necessary.
+    Guarantees groups >= 1 (never returns 0).
     
     Args:
         num_groups: Desired number of groups
         num_channels: Number of channels
         
     Returns:
-        Safe number of groups (guaranteed to divide num_channels)
+        Safe number of groups (guaranteed to divide num_channels, minimum 1)
     """
+    if num_channels <= 0:
+        raise ValueError(f"num_channels must be positive, got {num_channels}")
+    
     groups = min(num_groups, num_channels)
-    # Reduce groups until it divides num_channels
-    while num_channels % groups != 0:
+    # Reduce groups until it divides num_channels (but never go below 1)
+    while num_channels % groups != 0 and groups > 1:
         groups -= 1
-    return groups
+    return max(1, groups)  # Guard: ensure groups is at least 1
 
 
 class DecoderBlock(nn.Module):
@@ -57,19 +61,18 @@ class DecoderBlock(nn.Module):
         """
         super().__init__()
         
-        # Compute safe group sizes
-        groups1 = safe_group_norm_groups(num_groups, out_channels)
-        groups2 = safe_group_norm_groups(num_groups, out_channels)
+        # Compute safe group size (same for both GroupNorm layers)
+        groups = safe_group_norm_groups(num_groups, out_channels)
         
         self.conv1 = nn.Conv2d(
             in_channels + skip_channels, out_channels, kernel_size=3, padding=1, bias=False
         )
-        self.gn1 = nn.GroupNorm(groups1, out_channels)
+        self.gn1 = nn.GroupNorm(groups, out_channels)
         self.relu1 = nn.ReLU(inplace=True)
         self.conv2 = nn.Conv2d(
             out_channels, out_channels, kernel_size=3, padding=1, bias=False
         )
-        self.gn2 = nn.GroupNorm(groups2, out_channels)
+        self.gn2 = nn.GroupNorm(groups, out_channels)
         self.relu2 = nn.ReLU(inplace=True)
     
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
