@@ -1,3 +1,4 @@
+# src/data/dataset.py
 """PyTorch Dataset classes for DeepGlobe and xBD datasets."""
 
 import numpy as np
@@ -104,12 +105,28 @@ class XBDDataset(Dataset):
                 image = image_data['image']
             else:
                 image = image_data[image_data.files[0]]
-            # Ensure shape is [H, W, 6] and convert to uint8
-            if image.dtype != np.uint8:
-                image = image.astype(np.uint8)
+            
+            # Handle dtype conversion properly (avoid data corruption)
+            if image.dtype == np.float32 or image.dtype == np.float64:
+                # Float in [0, 1] range - convert to uint8 [0, 255]
+                if image.max() <= 1.0:
+                    image = (image * 255.0).astype(np.uint8)
+                else:
+                    # Float in [0, 255] range - clamp and convert
+                    image = np.clip(image, 0, 255).astype(np.uint8)
+            elif image.dtype in [np.int16, np.int32, np.int64]:
+                # Integer types - clamp to [0, 255] and convert
+                image = np.clip(image, 0, 255).astype(np.uint8)
+            elif image.dtype == np.uint8:
+                # Already uint8 - no conversion needed
+                pass
+            else:
+                # Unknown dtype - try safe conversion
+                image = np.clip(image, 0, 255).astype(np.uint8)
+            
             # Ensure correct shape: [H, W, 6]
             if len(image.shape) == 3 and image.shape[2] == 6:
-                pass  # Correct shape
+                pass  # Correct shape [H, W, 6]
             elif len(image.shape) == 3 and image.shape[0] == 6:
                 image = np.transpose(image, (1, 2, 0))  # [6, H, W] -> [H, W, 6]
             else:

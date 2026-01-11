@@ -1,3 +1,4 @@
+# src/engine/trainer.py
 """Multi-task training loop with alternating batches."""
 
 import torch
@@ -42,24 +43,25 @@ def train_one_epoch(
         dg_loss_fn: DeepGlobe loss function
         xbd_loss_fn: xBD loss function
         device: Device to train on
-        max_steps: Maximum number of training steps (None = no limit)
+        max_steps: Maximum number of training steps. If None, uses default:
+                   2 * min(len(dg_train), len(xbd_train)) for 1:1 alternating
     
     Returns:
         Dictionary with training losses
     """
     model.train()
     
+    # Set default epoch length if not provided (1:1 alternating)
+    if max_steps is None:
+        max_steps = 2 * min(len(dg_train), len(xbd_train))
+    
     dg_iter = iter(dg_train)
     xbd_iter = iter(xbd_train)
     
     dg_losses = []
     xbd_losses = []
-    step = 0
     
-    while True:
-        if max_steps is not None and step >= max_steps:
-            break
-        
+    for step in range(max_steps):
         if step % 2 == 0:
             # Even step: DeepGlobe
             try:
@@ -103,13 +105,11 @@ def train_one_epoch(
             optimizer.step()
             
             xbd_losses.append(loss.item())
-        
-        step += 1
     
     return {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
         'xbd_train_loss': sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0,
-        'steps': step
+        'steps': max_steps
     }
 
 
@@ -247,18 +247,18 @@ def train_multi_task(
         combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
         print(f"  Combined score: {combined_score:.4f}")
         
-        # Save checkpoints
-        checkpoint_manager.save_checkpoints(
-            model, optimizer, epoch, global_step, val_metrics, best_scores
-        )
-        
-        # Update best scores
+        # Update best scores BEFORE saving checkpoints (so checkpoint contains correct best_scores)
         if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
             best_scores['dg_mIoU'] = val_metrics['dg_mIoU']
         if val_metrics['xbd_iou_destroyed'] > best_scores['xbd_iou_destroyed']:
             best_scores['xbd_iou_destroyed'] = val_metrics['xbd_iou_destroyed']
         if combined_score > best_scores['combined']:
             best_scores['combined'] = combined_score
+        
+        # Save checkpoints (with updated best_scores)
+        checkpoint_manager.save_checkpoints(
+            model, optimizer, epoch, global_step, val_metrics, best_scores
+        )
     
     return best_scores
 

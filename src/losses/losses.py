@@ -1,3 +1,4 @@
+# src/losses/losses.py
 """Loss functions for multi-task segmentation."""
 
 import torch

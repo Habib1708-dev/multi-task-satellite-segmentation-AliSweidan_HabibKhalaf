@@ -1,3 +1,4 @@
+# src/models/model.py
 """Multi-task segmentation model for DeepGlobe and xBD datasets.
 
 Architecture:

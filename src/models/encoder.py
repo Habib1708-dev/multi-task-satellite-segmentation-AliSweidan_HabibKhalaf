@@ -1,3 +1,4 @@
+# src/models/encoder.py
 """Shared ResNet50 encoder with multi-scale feature extraction for U-Net skip connections."""
 
 import torch

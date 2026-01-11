@@ -1,13 +1,58 @@
+# src/data/dataloaders.py
 """DataLoader setup for multi-task training."""
 
+import random
+import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from pathlib import Path
 from typing import Tuple, Optional
+import ast
 
 from .dataset import DeepGlobeDataset, XBDDataset
 from .indexing.splits import get_deepglobe_split, get_xbd_split
-from .sampling import create_xbd_weighted_sampler
+from .sampling import parse_pixel_distribution, compute_damage_ratios, compute_sample_weight
+
+
+def worker_init_fn(worker_id: int, seed: int):
+    """Initialize worker with deterministic seed.
+    
+    Args:
+        worker_id: Worker process ID
+        seed: Base seed (will be offset by worker_id)
+    """
+    worker_seed = seed + worker_id
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+    torch.manual_seed(worker_seed)
+
+
+def create_xbd_weights_from_dataframe(df) -> torch.Tensor:
+    """Create weights array directly from dataset dataframe.
+    
+    This ensures indices align 1:1 with the dataset.
+    
+    Args:
+        df: DataFrame with 'pixel_distribution' column
+    
+    Returns:
+        Tensor of weights for WeightedRandomSampler
+    """
+    weights = []
+    
+    for idx, row in df.iterrows():
+        # Parse pixel distribution
+        pixel_dist_str = row['pixel_distribution']
+        pixel_dist = parse_pixel_distribution(pixel_dist_str)
+        
+        # Compute ratios
+        damage_ratio, severe_ratio, building_ratio = compute_damage_ratios(pixel_dist)
+        
+        # Compute weight
+        weight = compute_sample_weight(damage_ratio, severe_ratio)
+        weights.append(weight)
+    
+    return torch.tensor(weights, dtype=torch.float32)
 
 
 def create_dataloaders(
@@ -34,10 +79,13 @@ def create_dataloaders(
         torch.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
+        np.random.seed(seed)
+        random.seed(seed)
         generator = torch.Generator()
         generator.manual_seed(seed)
     else:
         generator = None
+        seed = 42  # Default seed for worker_init_fn
     
     # Load DeepGlobe splits
     dg_train_df = get_deepglobe_split('train', deepglobe_metadata_path)
@@ -53,26 +101,18 @@ def create_dataloaders(
     xbd_train_dataset = XBDDataset(xbd_train_df, split='train')
     xbd_val_dataset = XBDDataset(xbd_val_df, split='val')
     
-    # Create xBD weighted sampler for training (tier3 only)
-    # The sampler is created from the registry filtered to tier3
-    # Since xbd_train_df is also filtered to tier3, indices should align
-    # But we need to ensure the sampler uses dataset indices (0 to len(dataset)-1)
-    xbd_sampler, valid_registry_indices = create_xbd_weighted_sampler(
-        registry_path=xbd_metadata_path,
-        train_tiers=['tier3'],
-        filter_extreme_bg=False,
-        generator=generator,
-        num_samples=len(xbd_train_df)  # Use dataset size
+    # Create xBD weighted sampler directly from dataset dataframe
+    # This ensures indices align 1:1 (weights[i] corresponds to dataset[i])
+    xbd_weights = create_xbd_weights_from_dataframe(xbd_train_df)
+    xbd_sampler = WeightedRandomSampler(
+        weights=xbd_weights,
+        num_samples=len(xbd_train_df),
+        replacement=True,
+        generator=generator
     )
     
-    # If sampler filtered indices, create a subset dataset
-    # Otherwise, the sampler should work with the full dataset
-    if len(valid_registry_indices) < len(xbd_train_df):
-        # Map registry indices to dataset indices
-        # This assumes xbd_train_df is a subset of the registry in the same order
-        # In practice, you may need a more sophisticated mapping
-        from torch.utils.data import Subset
-        xbd_train_dataset = Subset(xbd_train_dataset, valid_registry_indices)
+    # Create worker_init_fn for reproducibility
+    worker_init = lambda worker_id: worker_init_fn(worker_id, seed) if seed is not None else None
     
     # Create DataLoaders
     dg_train = DataLoader(
@@ -80,7 +120,9 @@ def create_dataloaders(
         batch_size=batch_size,
         shuffle=True,  # DeepGlobe train: shuffle=True
         num_workers=num_workers,
-        pin_memory=True if torch.cuda.is_available() else False
+        pin_memory=True if torch.cuda.is_available() else False,
+        generator=generator,  # For deterministic shuffling
+        worker_init_fn=worker_init
     )
     
     dg_val = DataLoader(
@@ -88,7 +130,8 @@ def create_dataloaders(
         batch_size=batch_size,
         shuffle=False,  # Val loaders: sequential
         num_workers=num_workers,
-        pin_memory=True if torch.cuda.is_available() else False
+        pin_memory=True if torch.cuda.is_available() else False,
+        worker_init_fn=worker_init
     )
     
     xbd_train = DataLoader(
@@ -96,7 +139,8 @@ def create_dataloaders(
         batch_size=batch_size,
         sampler=xbd_sampler,  # xBD train: WeightedRandomSampler
         num_workers=num_workers,
-        pin_memory=True if torch.cuda.is_available() else False
+        pin_memory=True if torch.cuda.is_available() else False,
+        worker_init_fn=worker_init
     )
     
     xbd_val = DataLoader(
@@ -104,7 +148,8 @@ def create_dataloaders(
         batch_size=batch_size,
         shuffle=False,  # Val loaders: sequential
         num_workers=num_workers,
-        pin_memory=True if torch.cuda.is_available() else False
+        pin_memory=True if torch.cuda.is_available() else False,
+        worker_init_fn=worker_init
     )
     
     return dg_train, dg_val, xbd_train, xbd_val
@@ -148,4 +193,3 @@ def create_alternating_iterators(
                 yield ('xbd', batch)
         
         step += 1
-
