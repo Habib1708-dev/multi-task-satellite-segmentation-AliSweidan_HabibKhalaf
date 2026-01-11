@@ -1,3 +1,4 @@
+# src/data/transforms/transforms.py
 """
 Task-safe data augmentation pipelines for DeepGlobe and xBD datasets.
 
@@ -16,23 +17,48 @@ from albumentations.pytorch import ToTensorV2
 def load_normalization_stats() -> Dict[str, Any]:
     """Load normalization statistics from JSON file.
     
+    Expected path: <project_root>/data/metadata/normalization_stats.json
+    
     Returns:
         Dictionary containing mean and std for 'deepglobe' and 'xbd' datasets.
+        Expected structure:
+        {
+            'deepglobe': {'mean': [r, g, b], 'std': [r, g, b]},
+            'xbd': {'mean': [pre_r, pre_g, pre_b, post_r, post_g, post_b], 
+                    'std': [pre_r, pre_g, pre_b, post_r, post_g, post_b]}
+        }
     
     Raises:
         FileNotFoundError: If normalization_stats.json is not found.
+        ValueError: If xBD stats don't have 6 channels for mean/std.
     """
     # Path resolution: from src/data/transforms/transforms.py to root/data/metadata/normalization_stats.json
     stats_path = Path(__file__).parent.parent.parent.parent / "data" / "metadata" / "normalization_stats.json"
     
     if not stats_path.exists():
         raise FileNotFoundError(
-            f"Normalization stats file not found at: {stats_path}. "
-            f"Please ensure the file exists."
+            f"Normalization stats file not found at: {stats_path.resolve()}. "
+            f"Please ensure the file exists at the expected location."
         )
     
     with open(stats_path, 'r') as f:
-        return json.load(f)
+        stats = json.load(f)
+    
+    # Validate xBD stats have 6 channels
+    if 'xbd' in stats:
+        xbd_stats = stats['xbd']
+        if 'mean' in xbd_stats and len(xbd_stats['mean']) != 6:
+            raise ValueError(
+                f"xBD normalization mean must have 6 values (got {len(xbd_stats['mean'])}). "
+                f"Expected: [pre_R, pre_G, pre_B, post_R, post_G, post_B]"
+            )
+        if 'std' in xbd_stats and len(xbd_stats['std']) != 6:
+            raise ValueError(
+                f"xBD normalization std must have 6 values (got {len(xbd_stats['std'])}). "
+                f"Expected: [pre_R, pre_G, pre_B, post_R, post_G, post_B]"
+            )
+    
+    return stats
 
 
 def get_deepglobe_train_transforms() -> A.Compose:
@@ -129,6 +155,10 @@ def get_xbd_train_transforms() -> A.Compose:
         A.RandomRotate90(p=0.5),
         
         # Conservative photometric augmentation (applied consistently to all 6 channels)
+        # Note: This applies the same brightness/contrast adjustment to all 6 channels,
+        # which maintains the relative relationship between pre/post images. If pre/post
+        # images have very different brightness distributions, this might reduce realism
+        # slightly, but ensures paired consistency. This is a modeling choice, not a bug.
         A.RandomBrightnessContrast(
             brightness_limit=0.07,
             contrast_limit=0.07,
