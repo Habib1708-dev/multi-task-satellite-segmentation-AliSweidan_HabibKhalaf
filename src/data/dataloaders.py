@@ -4,10 +4,10 @@
 import random
 import numpy as np
 import torch
+import pandas as pd
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from pathlib import Path
 from typing import Tuple, Optional
-import ast
 
 from .dataset import DeepGlobeDataset, XBDDataset
 from .indexing.splits import get_deepglobe_split, get_xbd_split
@@ -41,15 +41,22 @@ def create_xbd_weights_from_dataframe(df) -> torch.Tensor:
     weights = []
     
     for idx, row in df.iterrows():
-        # Parse pixel distribution
-        pixel_dist_str = row['pixel_distribution']
-        pixel_dist = parse_pixel_distribution(pixel_dist_str)
+        try:
+            # Parse pixel distribution with defensive fallback
+            pixel_dist_str = row.get('pixel_distribution', '{}')
+            if pd.isna(pixel_dist_str) or pixel_dist_str == '':
+                # Default weight for missing/invalid data
+                weight = 1.0
+            else:
+                pixel_dist = parse_pixel_distribution(pixel_dist_str)
+                # Compute ratios
+                damage_ratio, severe_ratio, _ = compute_damage_ratios(pixel_dist)
+                # Compute weight
+                weight = compute_sample_weight(damage_ratio, severe_ratio)
+        except (ValueError, KeyError, TypeError) as e:
+            # Fallback to default weight if parsing fails
+            weight = 1.0
         
-        # Compute ratios
-        damage_ratio, severe_ratio, building_ratio = compute_damage_ratios(pixel_dist)
-        
-        # Compute weight
-        weight = compute_sample_weight(damage_ratio, severe_ratio)
         weights.append(weight)
     
     return torch.tensor(weights, dtype=torch.float32)
@@ -83,9 +90,11 @@ def create_dataloaders(
         random.seed(seed)
         generator = torch.Generator()
         generator.manual_seed(seed)
+        # Create worker_init_fn for deterministic workers
+        worker_init = lambda wid: worker_init_fn(wid, seed)
     else:
         generator = None
-        seed = 42  # Default seed for worker_init_fn
+        worker_init = None  # No deterministic seeding
     
     # Load DeepGlobe splits
     dg_train_df = get_deepglobe_split('train', deepglobe_metadata_path)
@@ -110,9 +119,6 @@ def create_dataloaders(
         replacement=True,
         generator=generator
     )
-    
-    # Create worker_init_fn for reproducibility
-    worker_init = lambda worker_id: worker_init_fn(worker_id, seed) if seed is not None else None
     
     # Create DataLoaders
     dg_train = DataLoader(

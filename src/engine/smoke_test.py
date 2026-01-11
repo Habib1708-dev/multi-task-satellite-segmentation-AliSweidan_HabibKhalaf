@@ -1,4 +1,12 @@
-"""End-to-end smoke test for multi-task training pipeline."""
+# src/engine/smoke_test.py
+"""End-to-end smoke test for multi-task training pipeline.
+
+Note: This module uses relative imports and should be run as a module:
+    python -m src.engine.smoke_test
+
+Alternatively, you can run it directly if the project root is in PYTHONPATH:
+    PYTHONPATH=. python src/engine/smoke_test.py
+"""
 
 import torch
 from pathlib import Path

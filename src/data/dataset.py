@@ -2,11 +2,9 @@
 """PyTorch Dataset classes for DeepGlobe and xBD datasets."""
 
 import numpy as np
-import torch
 from pathlib import Path
 from torch.utils.data import Dataset
 from PIL import Image
-import albumentations as A
 
 from .transforms.transforms import (
     get_deepglobe_train_transforms,
