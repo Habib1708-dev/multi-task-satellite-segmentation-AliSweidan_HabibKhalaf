@@ -1,0 +1,130 @@
+"""PyTorch Dataset classes for DeepGlobe and xBD datasets."""
+
+import numpy as np
+import torch
+from pathlib import Path
+from torch.utils.data import Dataset
+from PIL import Image
+import albumentations as A
+
+from .transforms.transforms import (
+    get_deepglobe_train_transforms,
+    get_deepglobe_val_transforms,
+    get_xbd_train_transforms,
+    get_xbd_val_transforms
+)
+
+
+class DeepGlobeDataset(Dataset):
+    """Dataset for DeepGlobe land cover segmentation.
+    
+    Loads 3-channel RGB images and single-channel integer masks.
+    """
+    
+    def __init__(self, metadata_df, transform=None, split='train'):
+        """Initialize DeepGlobe dataset.
+        
+        Args:
+            metadata_df: DataFrame with 'file_path' and 'mask_path' columns
+            transform: Optional Albumentations transform (if None, uses default for split)
+            split: 'train' or 'valid' (determines default transforms)
+        """
+        self.metadata_df = metadata_df.reset_index(drop=True)
+        self.split = split
+        
+        if transform is None:
+            if split == 'train':
+                self.transform = get_deepglobe_train_transforms()
+            else:
+                self.transform = get_deepglobe_val_transforms()
+        else:
+            self.transform = transform
+    
+    def __len__(self):
+        return len(self.metadata_df)
+    
+    def __getitem__(self, idx):
+        row = self.metadata_df.iloc[idx]
+        image_path = Path(row['file_path'])
+        mask_path = Path(row['mask_path'])
+        
+        # Load image (3-channel RGB)
+        image = np.array(Image.open(image_path).convert('RGB'), dtype=np.uint8)
+        
+        # Load mask (single-channel integer)
+        mask = np.array(Image.open(mask_path), dtype=np.int64)
+        
+        # Apply transforms
+        if self.transform:
+            transformed = self.transform(image=image, mask=mask)
+            image = transformed['image']
+            mask = transformed['mask']
+        
+        return image, mask
+
+
+class XBDDataset(Dataset):
+    """Dataset for xBD building damage segmentation.
+    
+    Loads 6-channel images (pre+post RGB) and single-channel integer masks.
+    """
+    
+    def __init__(self, metadata_df, transform=None, split='train'):
+        """Initialize xBD dataset.
+        
+        Args:
+            metadata_df: DataFrame with 'file_path' and 'mask_path' columns
+            transform: Optional Albumentations transform (if None, uses default for split)
+            split: 'train' or 'val' (determines default transforms)
+        """
+        self.metadata_df = metadata_df.reset_index(drop=True)
+        self.split = split
+        
+        if transform is None:
+            if split == 'train':
+                self.transform = get_xbd_train_transforms()
+            else:
+                self.transform = get_xbd_val_transforms()
+        else:
+            self.transform = transform
+    
+    def __len__(self):
+        return len(self.metadata_df)
+    
+    def __getitem__(self, idx):
+        row = self.metadata_df.iloc[idx]
+        image_path = Path(row['file_path'])
+        mask_path = Path(row['mask_path'])
+        
+        # Load 6-channel image from .npz
+        if image_path.suffix == '.npz':
+            image_data = np.load(image_path)
+            # Assume key is 'image' or first array
+            if 'image' in image_data:
+                image = image_data['image']
+            else:
+                image = image_data[image_data.files[0]]
+            # Ensure shape is [H, W, 6] and convert to uint8
+            if image.dtype != np.uint8:
+                image = image.astype(np.uint8)
+            # Ensure correct shape: [H, W, 6]
+            if len(image.shape) == 3 and image.shape[2] == 6:
+                pass  # Correct shape
+            elif len(image.shape) == 3 and image.shape[0] == 6:
+                image = np.transpose(image, (1, 2, 0))  # [6, H, W] -> [H, W, 6]
+            else:
+                raise ValueError(f"Unexpected image shape: {image.shape}, expected [H, W, 6]")
+        else:
+            raise ValueError(f"Expected .npz file for xBD, got {image_path.suffix}")
+        
+        # Load mask (single-channel integer)
+        mask = np.array(Image.open(mask_path), dtype=np.int64)
+        
+        # Apply transforms
+        if self.transform:
+            transformed = self.transform(image=image, mask=mask)
+            image = transformed['image']
+            mask = transformed['mask']
+        
+        return image, mask
+
