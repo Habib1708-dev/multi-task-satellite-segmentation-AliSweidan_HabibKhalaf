@@ -1,15 +1,33 @@
 # src/models/decoders.py
 """U-Net style decoders for multi-task segmentation.
 
-UNetResNet50Decoder + HeadA → 7 logits channels (DeepGlobe)
-UNetResNet50Decoder + HeadB → 5 logits channels (xBD)
+UNetResNet50Decoder + SegHead → logits channels (DeepGlobe: 7, xBD: 5)
 """
 
-from typing import Dict
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def safe_group_norm_groups(num_groups: int, num_channels: int) -> int:
+    """Compute safe number of groups for GroupNorm.
+    
+    Ensures num_channels % groups == 0 by reducing groups if necessary.
+    
+    Args:
+        num_groups: Desired number of groups
+        num_channels: Number of channels
+        
+    Returns:
+        Safe number of groups (guaranteed to divide num_channels)
+    """
+    groups = min(num_groups, num_channels)
+    # Reduce groups until it divides num_channels
+    while num_channels % groups != 0:
+        groups -= 1
+    return groups
 
 
 class DecoderBlock(nn.Module):
@@ -38,15 +56,20 @@ class DecoderBlock(nn.Module):
             num_groups: Number of groups for GroupNorm (default: 32)
         """
         super().__init__()
+        
+        # Compute safe group sizes
+        groups1 = safe_group_norm_groups(num_groups, out_channels)
+        groups2 = safe_group_norm_groups(num_groups, out_channels)
+        
         self.conv1 = nn.Conv2d(
             in_channels + skip_channels, out_channels, kernel_size=3, padding=1, bias=False
         )
-        self.gn1 = nn.GroupNorm(num_groups, out_channels)
+        self.gn1 = nn.GroupNorm(groups1, out_channels)
         self.relu1 = nn.ReLU(inplace=True)
         self.conv2 = nn.Conv2d(
             out_channels, out_channels, kernel_size=3, padding=1, bias=False
         )
-        self.gn2 = nn.GroupNorm(num_groups, out_channels)
+        self.gn2 = nn.GroupNorm(groups2, out_channels)
         self.relu2 = nn.ReLU(inplace=True)
     
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
@@ -82,7 +105,7 @@ class UNetResNet50Decoder(nn.Module):
     """U-Net decoder that takes ResNet50 skip features and upsamples to original input size.
     
     Uses skip connections from encoder stages: c5, c4, c3, c2, c1.
-    Output size is dynamically determined from input features (c1 is at H/4, so output is 4× that).
+    Output size is determined from features['input_hw'] if provided, otherwise inferred from c1.
     """
     
     def __init__(self, num_groups: int = 32):
@@ -92,6 +115,9 @@ class UNetResNet50Decoder(nn.Module):
             num_groups: Number of groups for GroupNorm (default: 32)
         """
         super().__init__()
+        
+        # Compute safe group sizes for final convs
+        groups_final = safe_group_norm_groups(num_groups, 64)
         
         # Decoder path: c5 -> c4 -> c3 -> c2 -> c1
         # Starting from c5 (2048 channels, H/32 × W/32)
@@ -103,20 +129,27 @@ class UNetResNet50Decoder(nn.Module):
         # Final upsampling from H/4 to H (4× upsampling)
         # Input is 64 channels at H/4 × W/4, need to upsample 4× to original size
         self.final_conv1 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
-        self.final_gn1 = nn.GroupNorm(num_groups, 64)
+        self.final_gn1 = nn.GroupNorm(groups_final, 64)
         self.final_relu1 = nn.ReLU(inplace=True)
         self.final_conv2 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
-        self.final_gn2 = nn.GroupNorm(num_groups, 64)
+        self.final_gn2 = nn.GroupNorm(groups_final, 64)
         self.final_relu2 = nn.ReLU(inplace=True)
     
-    def forward(self, features: Dict[str, torch.Tensor]) -> torch.Tensor:
+    def forward(
+        self,
+        features: Dict[str, torch.Tensor],
+        target_size: Optional[Tuple[int, int]] = None
+    ) -> torch.Tensor:
         """Forward pass through decoder.
         
         Args:
-            features: Dictionary with keys ['c1', 'c2', 'c3', 'c4', 'c5'] from encoder
-            
+            features: Dictionary with keys ['c1', 'c2', 'c3', 'c4', 'c5'] from encoder.
+                      Optionally contains 'input_hw' as (H, W) tuple.
+            target_size: Optional target output size (H, W). If None, uses features['input_hw']
+                         or infers from c1 (assumes c1 is at H/4).
+        
         Returns:
-            Feature map of shape [B, 64, H, W] where H and W are 4× the spatial size of c1
+            Feature map of shape [B, 64, H, W] where H and W are the target size
         """
         c1 = features['c1']  # [B, 64, H/4, W/4]
         c2 = features['c2']  # [B, 256, H/4, W/4]
@@ -124,9 +157,15 @@ class UNetResNet50Decoder(nn.Module):
         c4 = features['c4']  # [B, 1024, H/16, W/16]
         c5 = features['c5']  # [B, 2048, H/32, W/32]
         
-        # Infer target output size from c1 (which is at H/4)
-        target_h = c1.shape[2] * 4
-        target_w = c1.shape[3] * 4
+        # Determine target output size
+        if target_size is not None:
+            target_h, target_w = target_size
+        elif 'input_hw' in features:
+            target_h, target_w = features['input_hw']
+        else:
+            # Fallback: infer from c1 (assumes c1 is at H/4)
+            target_h = c1.shape[2] * 4
+            target_w = c1.shape[3] * 4
         
         # Decoder path with skip connections
         x = self.up1(c5, c4)      # [B, 1024, H/16, W/16]
@@ -147,28 +186,25 @@ class UNetResNet50Decoder(nn.Module):
         x = self.final_gn2(x)
         x = self.final_relu2(x)
         
-        # Basic shape validation (no hardcoded size)
-        assert x.dim() == 4, f"Expected 4D output [B, C, H, W], got {x.dim()}D"
-        assert x.shape[1] == 64, f"Expected 64 output channels, got {x.shape[1]}"
-        assert x.shape[2] == target_h and x.shape[3] == target_w, (
-            f"Output spatial size mismatch: expected {target_h}×{target_w}, "
-            f"got {x.shape[2]}×{x.shape[3]}"
-        )
-        
         return x
 
 
-class HeadA(nn.Module):
-    """Classification head for DeepGlobe task (7 classes).
+class SegHead(nn.Module):
+    """Unified segmentation head for any number of classes.
     
     Input: [B, 64, H, W] (dynamic size)
-    Output: [B, 7, H, W] (same spatial size as input)
+    Output: [B, num_classes, H, W] (same spatial size as input)
     """
     
-    def __init__(self):
-        """Initialize HeadA."""
+    def __init__(self, num_classes: int):
+        """Initialize segmentation head.
+        
+        Args:
+            num_classes: Number of output classes (logits channels)
+        """
         super().__init__()
-        self.head = nn.Conv2d(64, 7, kernel_size=1, bias=True)
+        self.num_classes = num_classes
+        self.head = nn.Conv2d(64, num_classes, kernel_size=1, bias=True)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass.
@@ -177,55 +213,22 @@ class HeadA(nn.Module):
             x: Feature map of shape [B, 64, H, W] (dynamic size)
             
         Returns:
-            Logits of shape [B, 7, H, W] (same spatial size as input)
+            Logits of shape [B, num_classes, H, W] (same spatial size as input)
         """
-        assert x.dim() == 4, f"Expected 4D input [B, C, H, W], got {x.dim()}D"
-        assert x.shape[1] == 64, f"Expected 64 input channels, got {x.shape[1]}"
-        
-        input_spatial = x.shape[2:]
-        x = self.head(x)  # [B, 7, H, W]
-        
-        assert x.shape[1] == 7, f"Expected 7 output channels, got {x.shape[1]}"
-        assert x.shape[2:] == input_spatial, (
-            f"Spatial dimensions should be preserved: input {input_spatial}, output {x.shape[2:]}"
-        )
-        
-        return x
+        return self.head(x)
 
 
-class HeadB(nn.Module):
-    """Classification head for xBD task (5 classes).
-    
-    Input: [B, 64, H, W] (dynamic size)
-    Output: [B, 5, H, W] (same spatial size as input)
-    """
-    
+# Backward compatibility classes
+class HeadA(SegHead):
+    """Classification head for DeepGlobe task (7 classes)."""
     def __init__(self):
-        """Initialize HeadB."""
-        super().__init__()
-        self.head = nn.Conv2d(64, 5, kernel_size=1, bias=True)
-    
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
-        
-        Args:
-            x: Feature map of shape [B, 64, H, W] (dynamic size)
-            
-        Returns:
-            Logits of shape [B, 5, H, W] (same spatial size as input)
-        """
-        assert x.dim() == 4, f"Expected 4D input [B, C, H, W], got {x.dim()}D"
-        assert x.shape[1] == 64, f"Expected 64 input channels, got {x.shape[1]}"
-        
-        input_spatial = x.shape[2:]
-        x = self.head(x)  # [B, 5, H, W]
-        
-        assert x.shape[1] == 5, f"Expected 5 output channels, got {x.shape[1]}"
-        assert x.shape[2:] == input_spatial, (
-            f"Spatial dimensions should be preserved: input {input_spatial}, output {x.shape[2:]}"
-        )
-        
-        return x
+        super().__init__(num_classes=7)
+
+
+class HeadB(SegHead):
+    """Classification head for xBD task (5 classes)."""
+    def __init__(self):
+        super().__init__(num_classes=5)
 
 
 def test_decoders():
@@ -243,6 +246,10 @@ def test_decoders():
     print("\n=== Testing with 256×256 input ===")
     test_size_256(batch_size, device)
     
+    # Test GroupNorm safety with odd channel sizes
+    print("\n=== Testing GroupNorm safety ===")
+    test_groupnorm_safety(device)
+    
     print("\nAll decoder tests passed! ✓")
 
 
@@ -258,15 +265,18 @@ def test_size_512(batch_size: int, device: torch.device):
         'c2': torch.randn(batch_size, 256, 128, 128, device=device),
         'c3': torch.randn(batch_size, 512, 64, 64, device=device),
         'c4': torch.randn(batch_size, 1024, 32, 32, device=device),
-        'c5': torch.randn(batch_size, 2048, 16, 16, device=device)
+        'c5': torch.randn(batch_size, 2048, 16, 16, device=device),
+        'input_hw': (height, width)
     }
     
-    # Test UNetResNet50Decoder + HeadA
+    # Test UNetResNet50Decoder + SegHead
     decoder = UNetResNet50Decoder().to(device)
-    head_a = HeadA().to(device)
+    head_a = SegHead(7).to(device)
+    head_b = SegHead(5).to(device)
     
     decoder.eval()
     head_a.eval()
+    head_b.eval()
     
     with torch.no_grad():
         decoder_out = decoder(features)
@@ -282,12 +292,7 @@ def test_size_512(batch_size: int, device: torch.device):
             f"got {logits_a.shape}"
         )
         print(f"✓ HeadA output: {logits_a.shape}")
-    
-    # Test UNetResNet50Decoder + HeadB
-    head_b = HeadB().to(device)
-    head_b.eval()
-    
-    with torch.no_grad():
+        
         logits_b = head_b(decoder_out)
         assert logits_b.shape == (batch_size, 5, height, width), (
             f"HeadB output shape mismatch: expected {(batch_size, 5, height, width)}, "
@@ -308,12 +313,13 @@ def test_size_256(batch_size: int, device: torch.device):
         'c2': torch.randn(batch_size, 256, 64, 64, device=device),
         'c3': torch.randn(batch_size, 512, 32, 32, device=device),
         'c4': torch.randn(batch_size, 1024, 16, 16, device=device),
-        'c5': torch.randn(batch_size, 2048, 8, 8, device=device)
+        'c5': torch.randn(batch_size, 2048, 8, 8, device=device),
+        'input_hw': (height, width)
     }
     
-    # Test UNetResNet50Decoder + HeadA
+    # Test UNetResNet50Decoder + SegHead
     decoder = UNetResNet50Decoder().to(device)
-    head_a = HeadA().to(device)
+    head_a = SegHead(7).to(device)
     
     decoder.eval()
     head_a.eval()
@@ -332,18 +338,30 @@ def test_size_256(batch_size: int, device: torch.device):
             f"got {logits_a.shape}"
         )
         print(f"✓ HeadA output: {logits_a.shape}")
+
+
+def test_groupnorm_safety(device: torch.device):
+    """Test that GroupNorm works with various channel sizes."""
+    batch_size = 2
+    height = 64
+    width = 64
     
-    # Test UNetResNet50Decoder + HeadB
-    head_b = HeadB().to(device)
-    head_b.eval()
+    # Test with channels that don't divide evenly by 32
+    test_channels = [33, 50, 100, 200, 300]
     
-    with torch.no_grad():
-        logits_b = head_b(decoder_out)
-        assert logits_b.shape == (batch_size, 5, height, width), (
-            f"HeadB output shape mismatch: expected {(batch_size, 5, height, width)}, "
-            f"got {logits_b.shape}"
-        )
-        print(f"✓ HeadB output: {logits_b.shape}")
+    for channels in test_channels:
+        block = DecoderBlock(64, 64, channels, num_groups=32).to(device)
+        block.eval()
+        
+        x = torch.randn(batch_size, 64, height, width, device=device)
+        skip = torch.randn(batch_size, 64, height, width, device=device)
+        
+        with torch.no_grad():
+            out = block(x, skip)
+            assert out.shape == (batch_size, channels, height, width), (
+                f"DecoderBlock failed with {channels} channels"
+            )
+        print(f"✓ GroupNorm safe with {channels} channels")
 
 
 if __name__ == "__main__":

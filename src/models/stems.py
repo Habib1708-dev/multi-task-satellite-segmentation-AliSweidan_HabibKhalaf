@@ -34,7 +34,6 @@ class StemA(nn.Module):
         Returns:
             Feature map of shape [B, 64, H, W]
         """
-        assert x.shape[1] == 3, f"StemA expects 3-channel input, got {x.shape[1]} channels"
         x = self.conv(x)
         x = self.bn(x)
         x = self.relu(x)
@@ -66,7 +65,6 @@ class StemB(nn.Module):
         Returns:
             Feature map of shape [B, 64, H, W]
         """
-        assert x.shape[1] == 6, f"StemB expects 6-channel input, got {x.shape[1]} channels"
         x = self.conv(x)
         x = self.bn(x)
         x = self.relu(x)

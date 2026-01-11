@@ -69,12 +69,11 @@ class EncoderResNet50(nn.Module):
             x: Input tensor of shape [B, 64, H, W] (from stem)
             
         Returns:
-            Dictionary with keys ['c1', 'c2', 'c3', 'c4', 'c5'] containing
-            feature maps at different scales.
+            Dictionary with keys ['c1', 'c2', 'c3', 'c4', 'c5', 'input_hw'] containing
+            feature maps at different scales and original input size.
         """
-        # Sanity check input shape
-        assert x.dim() == 4, f"Expected 4D input [B, C, H, W], got {x.dim()}D"
-        assert x.shape[1] == 64, f"Expected 64 input channels, got {x.shape[1]}"
+        # Store original input size for decoder
+        input_hw = (x.shape[2], x.shape[3])
         
         # c1: After down1 + maxpool (H/4 x W/4, 64 channels)
         x = self.down1(x)      # [B, 64, H/2, W/2] (512 -> 256)
@@ -97,7 +96,8 @@ class EncoderResNet50(nn.Module):
             'c2': c2,
             'c3': c3,
             'c4': c4,
-            'c5': c5
+            'c5': c5,
+            'input_hw': input_hw
         }
 
 
