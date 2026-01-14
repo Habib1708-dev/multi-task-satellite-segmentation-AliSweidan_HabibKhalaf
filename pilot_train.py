@@ -16,8 +16,9 @@ import torch
 from pathlib import Path
 import sys
 
-# Add project root to path
-sys.path.insert(0, str(Path(__file__).parent))
+# Add project root to path (robust path handling)
+PROJECT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.dataloaders import create_dataloaders
 from src.models.model import MultiTaskSegmentationModel

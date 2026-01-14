@@ -107,10 +107,12 @@ def train_one_epoch(
             logits = model.forward('deepglobe', images)
             loss = dg_loss_fn(logits, masks)
             
-            # Check for NaN/Inf
+            # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
-                import warnings
-                warnings.warn(f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}")
+                raise RuntimeError(
+                    f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}. "
+                    "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
+                )
             
             # Backward
             optimizer.zero_grad()
@@ -134,10 +136,12 @@ def train_one_epoch(
             logits = model.forward('xbd', images)
             loss = xbd_loss_fn(logits, masks)
             
-            # Check for NaN/Inf
+            # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
-                import warnings
-                warnings.warn(f"Non-finite xBD loss detected at step {step}: {loss.item()}")
+                raise RuntimeError(
+                    f"Non-finite xBD loss detected at step {step}: {loss.item()}. "
+                    "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
+                )
             
             # Backward
             optimizer.zero_grad()
@@ -246,9 +250,23 @@ def train_multi_task(
     # Move model to device
     model = model.to(device)
     
-    # Initialize loss functions
-    dg_loss_fn = DeepGlobeLoss()
-    xbd_loss_fn = XBDLoss()
+    # Initialize loss functions with explicit defaults
+    # DeepGlobe: CE + 0.5*Dice (Focal OFF by default)
+    dg_loss_fn = DeepGlobeLoss(
+        use_dice=True,
+        dice_weight=0.5,
+        use_focal=False,
+        focal_weight=0.0
+    )
+    # xBD: CE + 0.5*Dice + 0.5*Focal (Focal ON for rare Destroyed class)
+    xbd_loss_fn = XBDLoss(
+        use_dice=True,
+        dice_weight=0.5,
+        use_focal=True,
+        focal_weight=0.5,
+        focal_gamma=2.0,
+        focal_alpha=None
+    )
     
     # Initialize optimizer
     optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
@@ -265,7 +283,6 @@ def train_multi_task(
     }
     
     # Log BN freeze status once at the start
-    # Check BN freeze count by calling freeze_batchnorm (will be called again in train_one_epoch)
     model.train()
     bn_count = freeze_batchnorm(model)
     print(f"BatchNorm frozen: {bn_count} layers set to eval()")

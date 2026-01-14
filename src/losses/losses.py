@@ -46,18 +46,29 @@ class SoftDiceLoss(nn.Module):
         Returns:
             Scalar loss tensor (1 - dice_coefficient)
         """
+        # Cast target to long for safety
+        target = target.long()
+        
         # Get softmax probabilities
         probs = F.softmax(logits, dim=1)  # [B, C, H, W]
         num_classes = probs.shape[1]
         
-        # Create one-hot encoding for target
-        target_one_hot = F.one_hot(target, num_classes).permute(0, 3, 1, 2).float()  # [B, C, H, W]
-        
-        # Mask out ignore_index if specified
+        # Create valid mask for ignore_index pixels
         if self.ignore_index is not None:
-            valid_mask = (target != self.ignore_index).unsqueeze(1).float()  # [B, 1, H, W]
-            probs = probs * valid_mask
-            target_one_hot = target_one_hot * valid_mask
+            valid_mask = (target != self.ignore_index).float()  # [B, H, W]
+        else:
+            valid_mask = torch.ones_like(target, dtype=torch.float)  # [B, H, W]
+        
+        # Clamp target to valid range [0, C-1] for one_hot safety
+        target_clamped = torch.clamp(target, 0, num_classes - 1)  # [B, H, W]
+        
+        # Create one-hot encoding for clamped target
+        target_one_hot = F.one_hot(target_clamped, num_classes).permute(0, 3, 1, 2).float()  # [B, C, H, W]
+        
+        # Apply valid mask to exclude ignore_index pixels
+        valid_mask_expanded = valid_mask.unsqueeze(1)  # [B, 1, H, W]
+        probs = probs * valid_mask_expanded
+        target_one_hot = target_one_hot * valid_mask_expanded
         
         # Flatten spatial dimensions
         probs_flat = probs.view(probs.shape[0], probs.shape[1], -1)  # [B, C, H*W]
@@ -70,19 +81,16 @@ class SoftDiceLoss(nn.Module):
         # Compute Dice per class
         dice_per_class = (2.0 * intersection + self.smooth) / (union + self.smooth)  # [B, C]
         
-        # Average over valid classes
-        if self.ignore_index is not None:
-            # Exclude ignore_index class and only consider classes that have pixels in the target
+        # Average over valid classes (excluding ignore_index class if it's in [0..C-1])
+        if self.ignore_index is not None and 0 <= self.ignore_index < num_classes:
+            # Exclude ignore_index class from averaging
             class_mask = torch.ones_like(dice_per_class)  # [B, C]
             class_mask[:, self.ignore_index] = 0  # Exclude ignore_index class
-            valid_classes = (target_flat.sum(dim=2) > 0).float() * class_mask  # [B, C]
-            dice_per_class = dice_per_class * valid_classes
-            dice = dice_per_class.sum(dim=1) / (valid_classes.sum(dim=1) + self.smooth)  # [B]
+            dice_per_class = dice_per_class * class_mask
+            dice = dice_per_class.sum(dim=1) / (class_mask.sum(dim=1) + self.smooth)  # [B]
         else:
-            # Only consider classes that have pixels in the target
-            valid_classes = (target_flat.sum(dim=2) > 0).float()  # [B, C]
-            dice_per_class = dice_per_class * valid_classes
-            dice = dice_per_class.sum(dim=1) / (valid_classes.sum(dim=1) + self.smooth)  # [B]
+            # Average over all classes
+            dice = dice_per_class.mean(dim=1)  # [B]
         
         # Return 1 - dice (loss) averaged over batch
         return (1.0 - dice).mean()
@@ -118,32 +126,44 @@ class FocalLoss(nn.Module):
         Returns:
             Scalar loss tensor
         """
-        # Compute cross-entropy loss per pixel (reduction='none')
-        ce_loss = F.cross_entropy(logits, target, reduction='none', ignore_index=self.ignore_index)  # [B, H, W]
+        # Cast target to long for safety
+        target = target.long()
         
-        # Get probabilities of true class
-        probs = F.softmax(logits, dim=1)  # [B, C, H, W]
-        target_one_hot = F.one_hot(target, num_classes=probs.shape[1]).permute(0, 3, 1, 2)  # [B, C, H, W]
-        pt = (probs * target_one_hot).sum(dim=1)  # [B, H, W] - probability of true class
-        
-        # Compute focal weight: (1 - pt)^gamma
-        focal_weight = (1.0 - pt) ** self.gamma  # [B, H, W]
-        
-        # Apply alpha if provided
-        if self.alpha is not None:
-            focal_weight = self.alpha * focal_weight
-        
-        # Compute focal loss
-        focal_loss = focal_weight * ce_loss  # [B, H, W]
-        
-        # Mask out ignore_index pixels
+        # Create valid mask for ignore_index pixels
         if self.ignore_index is not None:
-            valid_mask = (target != self.ignore_index).float()  # [B, H, W]
-            focal_loss = focal_loss * valid_mask
-            # Average over valid pixels only
-            return focal_loss.sum() / (valid_mask.sum() + 1e-6)
+            valid_mask = (target != self.ignore_index)  # [B, H, W]
         else:
-            return focal_loss.mean()
+            valid_mask = torch.ones_like(target, dtype=torch.bool)  # [B, H, W]
+        
+        # For ignore_index pixels, we need to compute CE but then mask them out
+        # Use a temporary target where ignore_index is replaced with a valid class for CE computation
+        # (we'll mask the result anyway, so the value doesn't matter)
+        target_for_ce = target.clone()
+        if self.ignore_index is not None:
+            # Replace ignore_index with 0 temporarily (will be masked out anyway)
+            target_for_ce[~valid_mask] = 0
+        
+        # Compute cross-entropy loss per pixel (reduction='none')
+        ce_loss = F.cross_entropy(logits, target_for_ce, reduction='none')  # [B, H, W]
+        
+        # Get probabilities of true class: pt = exp(-ce)
+        pt = torch.exp(-ce_loss)  # [B, H, W] - probability of true class
+        
+        # Compute focal loss: (1 - pt)^gamma * ce
+        focal_loss = ((1.0 - pt) ** self.gamma) * ce_loss  # [B, H, W]
+        
+        # Apply alpha if provided (scalar weight)
+        if self.alpha is not None:
+            focal_loss = self.alpha * focal_loss
+        
+        # Mask out ignore_index pixels and compute mean over valid pixels only
+        focal_loss = focal_loss * valid_mask.float()  # [B, H, W]
+        valid_count = valid_mask.sum()
+        if valid_count > 0:
+            return focal_loss.sum() / valid_count
+        else:
+            # No valid pixels, return zero loss
+            return torch.tensor(0.0, device=logits.device, dtype=logits.dtype, requires_grad=True)
 
 
 class DeepGlobeLoss(nn.Module):
