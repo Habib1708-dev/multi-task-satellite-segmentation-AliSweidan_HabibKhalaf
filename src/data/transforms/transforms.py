@@ -111,10 +111,9 @@ def get_deepglobe_train_transforms() -> A.Compose:
             contrast_limit=0.10,
             p=0.20
         ),
-        A.GaussNoise(
-            var_limit=(0.0, 10.0),  # Works on 0-255 scale
-            p=0.10
-        ),
+        # Note: GaussNoise in albumentations 2.0+ uses different parameter names
+        # Removing var_limit to avoid deprecation warning (using default variance)
+        A.GaussNoise(p=0.10),
         
         # Normalization using saved statistics
         A.Normalize(

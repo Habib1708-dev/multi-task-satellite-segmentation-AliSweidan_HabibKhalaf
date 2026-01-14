@@ -29,7 +29,7 @@ def smoke_test_dataloaders():
             seed=42
         )
         
-        print(f"✓ DataLoaders created successfully")
+        print(f"[OK] DataLoaders created successfully")
         print(f"  DG train: {len(dg_train)} batches")
         print(f"  DG val: {len(dg_val)} batches")
         print(f"  xBD train: {len(xbd_train)} batches")
@@ -56,14 +56,14 @@ def smoke_test_dataloaders():
         assert xbd_masks.min() >= 0 and xbd_masks.max() <= 4, \
             f"xBD masks should be in [0..4], got [{xbd_masks.min()}..{xbd_masks.max()}]"
         
-        print(f"✓ Batch shapes correct")
+        print(f"[OK] Batch shapes correct")
         print(f"  DG: images {dg_images.shape}, masks {dg_masks.shape}")
         print(f"  xBD: images {xbd_images.shape}, masks {xbd_masks.shape}")
         
         return True
         
     except Exception as e:
-        print(f"✗ DataLoader test failed: {e}")
+        print(f"[FAIL] DataLoader test failed: {e}")
         import traceback
         traceback.print_exc()
         return False
@@ -99,7 +99,7 @@ def smoke_test_model_forward():
                 f"DeepGlobe logits shape mismatch: {dg_logits.shape}"
             assert torch.isfinite(dg_logits).all(), "DeepGlobe logits contain NaN/Inf"
         
-        print(f"✓ DeepGlobe forward pass: {dg_logits.shape}")
+        print(f"[OK] DeepGlobe forward pass: {dg_logits.shape}")
         
         # Test xBD forward
         xbd_batch = next(iter(xbd_train))
@@ -113,12 +113,12 @@ def smoke_test_model_forward():
                 f"xBD logits shape mismatch: {xbd_logits.shape}"
             assert torch.isfinite(xbd_logits).all(), "xBD logits contain NaN/Inf"
         
-        print(f"✓ xBD forward pass: {xbd_logits.shape}")
+        print(f"[OK] xBD forward pass: {xbd_logits.shape}")
         
         return True
         
     except Exception as e:
-        print(f"✗ Model forward test failed: {e}")
+        print(f"[FAIL] Model forward test failed: {e}")
         import traceback
         traceback.print_exc()
         return False
@@ -157,7 +157,7 @@ def smoke_test_losses():
             assert torch.isfinite(dg_loss), f"DeepGlobe loss is NaN/Inf: {dg_loss}"
             assert dg_loss.item() > 0, f"DeepGlobe loss should be positive, got {dg_loss.item()}"
         
-        print(f"✓ DeepGlobe loss: {dg_loss.item():.4f}")
+        print(f"[OK] DeepGlobe loss: {dg_loss.item():.4f}")
         
         # Test xBD loss
         xbd_batch = next(iter(xbd_train))
@@ -171,12 +171,12 @@ def smoke_test_losses():
             assert torch.isfinite(xbd_loss), f"xBD loss is NaN/Inf: {xbd_loss}"
             assert xbd_loss.item() > 0, f"xBD loss should be positive, got {xbd_loss.item()}"
         
-        print(f"✓ xBD loss: {xbd_loss.item():.4f}")
+        print(f"[OK] xBD loss: {xbd_loss.item():.4f}")
         
         return True
         
     except Exception as e:
-        print(f"✗ Loss test failed: {e}")
+        print(f"[FAIL] Loss test failed: {e}")
         import traceback
         traceback.print_exc()
         return False
@@ -218,7 +218,7 @@ def smoke_test_metrics():
         assert 'iou_per_class' in dg_results, "DeepGlobe metrics missing 'iou_per_class'"
         assert len(dg_results['iou_per_class']) == 7, "DeepGlobe should have 7 class IoUs"
         
-        print(f"✓ DeepGlobe metrics: mIoU={dg_results['mIoU']:.4f}")
+        print(f"[OK] DeepGlobe metrics: mIoU={dg_results['mIoU']:.4f}")
         
         # Test xBD metrics
         xbd_batch = next(iter(xbd_train))
@@ -236,13 +236,13 @@ def smoke_test_metrics():
         assert 'iou_per_class' in xbd_results, "xBD metrics missing 'iou_per_class'"
         assert len(xbd_results['iou_per_class']) == 5, "xBD should have 5 class IoUs"
         
-        print(f"✓ xBD metrics: macro IoU={xbd_results['iou_macro']:.4f}, "
+        print(f"[OK] xBD metrics: macro IoU={xbd_results['iou_macro']:.4f}, "
               f"IoU_destroyed={xbd_results['iou_destroyed']:.4f}")
         
         return True
         
     except Exception as e:
-        print(f"✗ Metrics test failed: {e}")
+        print(f"[FAIL] Metrics test failed: {e}")
         import traceback
         traceback.print_exc()
         return False
@@ -287,14 +287,14 @@ def smoke_test_one_epoch():
         assert torch.isfinite(torch.tensor(train_metrics['xbd_train_loss'])), \
             "xBD loss is NaN/Inf"
         
-        print(f"✓ One epoch completed: {train_metrics['steps']} steps")
+        print(f"[OK] One epoch completed: {train_metrics['steps']} steps")
         print(f"  DG loss: {train_metrics['dg_train_loss']:.4f}")
         print(f"  xBD loss: {train_metrics['xbd_train_loss']:.4f}")
         
         return True
         
     except Exception as e:
-        print(f"✗ One epoch test failed: {e}")
+        print(f"[FAIL] One epoch test failed: {e}")
         import traceback
         traceback.print_exc()
         return False
@@ -320,7 +320,7 @@ def run_all_smoke_tests():
             result = test_func()
             results.append((test_name, result))
         except Exception as e:
-            print(f"\n✗ {test_name} test crashed: {e}")
+            print(f"\n[FAIL] {test_name} test crashed: {e}")
             results.append((test_name, False))
     
     print("\n" + "=" * 70)
@@ -329,14 +329,14 @@ def run_all_smoke_tests():
     
     all_passed = True
     for test_name, result in results:
-        status = "✓ PASS" if result else "✗ FAIL"
+        status = "[PASS]" if result else "[FAIL]"
         print(f"{status}: {test_name}")
         if not result:
             all_passed = False
     
     print("=" * 70)
     if all_passed:
-        print("All smoke tests passed! ✓")
+        print("All smoke tests passed! [SUCCESS]")
     else:
         print("Some smoke tests failed. Please review errors above.")
     

@@ -2,6 +2,7 @@
 """PyTorch Dataset classes for DeepGlobe and xBD datasets."""
 
 import numpy as np
+import torch
 from pathlib import Path
 from torch.utils.data import Dataset
 from PIL import Image
@@ -58,6 +59,12 @@ class DeepGlobeDataset(Dataset):
             transformed = self.transform(image=image, mask=mask)
             image = transformed['image']
             mask = transformed['mask']
+        
+        # Ensure mask is torch.long (int64) for CrossEntropyLoss compatibility
+        if isinstance(mask, torch.Tensor):
+            mask = mask.long()
+        elif isinstance(mask, np.ndarray):
+            mask = torch.from_numpy(mask).long()
         
         return image, mask
 
@@ -141,6 +148,12 @@ class XBDDataset(Dataset):
             transformed = self.transform(image=image, mask=mask)
             image = transformed['image']
             mask = transformed['mask']
+        
+        # Ensure mask is torch.long (int64) for CrossEntropyLoss compatibility
+        if isinstance(mask, torch.Tensor):
+            mask = mask.long()
+        elif isinstance(mask, np.ndarray):
+            mask = torch.from_numpy(mask).long()
         
         return image, mask
 
