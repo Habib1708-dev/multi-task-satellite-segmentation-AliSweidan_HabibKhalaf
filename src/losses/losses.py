@@ -53,17 +53,24 @@ class SoftDiceLoss(nn.Module):
         probs = F.softmax(logits, dim=1)  # [B, C, H, W]
         num_classes = probs.shape[1]
         
-        # Create valid mask for ignore_index pixels
+        # Validate non-ignore pixels and prepare target for one_hot
         if self.ignore_index is not None:
-            valid_mask = (target != self.ignore_index).float()  # [B, H, W]
+            valid_mask_bool = (target != self.ignore_index)
+            if valid_mask_bool.any():
+                t = target[valid_mask_bool]
+                if (t.min() < 0) or (t.max() >= num_classes):
+                    raise ValueError(f"Target has invalid class ids: min={t.min().item()} max={t.max().item()} C={num_classes}")
+            target_for_oh = target.clone()
+            target_for_oh[~valid_mask_bool] = 0  # Clamp ignore pixels to 0 (will be masked out anyway)
+            valid_mask = valid_mask_bool.float()  # [B, H, W]
         else:
+            if (target.min() < 0) or (target.max() >= num_classes):
+                raise ValueError(f"Target has invalid class ids: min={target.min().item()} max={target.max().item()} C={num_classes}")
+            target_for_oh = target
             valid_mask = torch.ones_like(target, dtype=torch.float)  # [B, H, W]
         
-        # Clamp target to valid range [0, C-1] for one_hot safety
-        target_clamped = torch.clamp(target, 0, num_classes - 1)  # [B, H, W]
-        
-        # Create one-hot encoding for clamped target
-        target_one_hot = F.one_hot(target_clamped, num_classes).permute(0, 3, 1, 2).float()  # [B, C, H, W]
+        # Create one-hot encoding for validated target
+        target_one_hot = F.one_hot(target_for_oh, num_classes).permute(0, 3, 1, 2).float()  # [B, C, H, W]
         
         # Apply valid mask to exclude ignore_index pixels
         valid_mask_expanded = valid_mask.unsqueeze(1)  # [B, 1, H, W]
