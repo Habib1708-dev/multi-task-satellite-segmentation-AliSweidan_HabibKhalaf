@@ -1,5 +1,17 @@
 # src/losses/losses.py
-"""Loss functions for multi-task segmentation."""
+"""Loss functions for multi-task segmentation.
+
+Rationale for Dice + Focal Loss:
+- Dice Loss: Complements CrossEntropy by directly optimizing the IoU metric, which is
+  the primary evaluation metric for segmentation tasks. Helps with class imbalance
+  by focusing on overlap rather than pixel-wise accuracy.
+- Focal Loss: Addresses severe class imbalance (e.g., rare "Destroyed" class in xBD
+  dataset). Down-weights easy examples and focuses learning on hard, misclassified
+  examples. Particularly important for xBD where "Destroyed" buildings are <5% of pixels.
+- Combined approach: CE provides stable gradients, Dice optimizes IoU directly,
+  Focal handles rare classes. Default weights (CE + 0.5*Dice + 0.5*Focal for xBD)
+  balance these complementary objectives.
+"""
 
 import torch
 import torch.nn as nn

@@ -23,22 +23,33 @@ def set_seed(seed: int):
     torch.backends.cudnn.benchmark = False
 
 
-def freeze_batchnorm(model: nn.Module):
+def freeze_batchnorm(model: nn.Module) -> int:
     """Freeze BatchNorm layers to eval() mode while keeping rest of model in train().
     
     This is useful for small batch sizes where BatchNorm running statistics can be
     unstable. By freezing BatchNorm, we use stored statistics instead of updating
     them during training.
     
+    Rationale: With small batch sizes (e.g., batch_size=2 on 8GB GPU), BatchNorm's
+    running statistics become noisy and can hurt training stability. Freezing BN
+    forces the model to use stored statistics (from pretrained weights or previous
+    training), which is more stable for small batches.
+    
     Note: This does NOT disable gradients for BatchNorm parameters. It only freezes
     the running statistics and uses stored statistics for normalization.
     
     Args:
         model: PyTorch model to freeze BatchNorm layers in
+    
+    Returns:
+        Number of BatchNorm layers frozen
     """
+    count = 0
     for m in model.modules():
         if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
             m.eval()
+            count += 1
+    return count
 
 
 def train_one_epoch(
@@ -68,7 +79,7 @@ def train_one_epoch(
         Dictionary with training losses
     """
     model.train()
-    freeze_batchnorm(model)  # Freeze BN for small batch sizes
+    bn_count = freeze_batchnorm(model)  # Freeze BN for small batch sizes
     
     # Set default epoch length if not provided (1:1 alternating)
     if max_steps is None:
@@ -96,6 +107,11 @@ def train_one_epoch(
             logits = model.forward('deepglobe', images)
             loss = dg_loss_fn(logits, masks)
             
+            # Check for NaN/Inf
+            if not torch.isfinite(loss):
+                import warnings
+                warnings.warn(f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}")
+            
             # Backward
             optimizer.zero_grad()
             loss.backward()
@@ -118,6 +134,11 @@ def train_one_epoch(
             logits = model.forward('xbd', images)
             loss = xbd_loss_fn(logits, masks)
             
+            # Check for NaN/Inf
+            if not torch.isfinite(loss):
+                import warnings
+                warnings.warn(f"Non-finite xBD loss detected at step {step}: {loss.item()}")
+            
             # Backward
             optimizer.zero_grad()
             loss.backward()
@@ -128,7 +149,8 @@ def train_one_epoch(
     return {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
         'xbd_train_loss': sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0,
-        'steps': max_steps
+        'steps': max_steps,
+        'bn_frozen_count': bn_count
     }
 
 
@@ -241,6 +263,12 @@ def train_multi_task(
         'xbd_iou_destroyed': 0.0,
         'combined': 0.0
     }
+    
+    # Log BN freeze status once at the start
+    # Check BN freeze count by calling freeze_batchnorm (will be called again in train_one_epoch)
+    model.train()
+    bn_count = freeze_batchnorm(model)
+    print(f"BatchNorm frozen: {bn_count} layers set to eval()")
     
     for epoch in range(1, num_epochs + 1):
         print(f"\nEpoch {epoch}/{num_epochs}")
