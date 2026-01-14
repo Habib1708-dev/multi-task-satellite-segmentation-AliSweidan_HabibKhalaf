@@ -23,6 +23,24 @@ def set_seed(seed: int):
     torch.backends.cudnn.benchmark = False
 
 
+def freeze_batchnorm(model: nn.Module):
+    """Freeze BatchNorm layers to eval() mode while keeping rest of model in train().
+    
+    This is useful for small batch sizes where BatchNorm running statistics can be
+    unstable. By freezing BatchNorm, we use stored statistics instead of updating
+    them during training.
+    
+    Note: This does NOT disable gradients for BatchNorm parameters. It only freezes
+    the running statistics and uses stored statistics for normalization.
+    
+    Args:
+        model: PyTorch model to freeze BatchNorm layers in
+    """
+    for m in model.modules():
+        if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+            m.eval()
+
+
 def train_one_epoch(
     model: MultiTaskSegmentationModel,
     dg_train: DataLoader,
@@ -50,6 +68,7 @@ def train_one_epoch(
         Dictionary with training losses
     """
     model.train()
+    freeze_batchnorm(model)  # Freeze BN for small batch sizes
     
     # Set default epoch length if not provided (1:1 alternating)
     if max_steps is None:
