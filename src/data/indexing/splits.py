@@ -118,6 +118,54 @@ def get_deepglobe_split(
                 f"Available splits: {available_splits}"
             )
     
+    # Verify path structure matches split (for valid and test splits)
+    # This ensures we're using the new labeled splits, not the raw unlabeled ones
+    if split_name == 'valid':
+        # Check that BOTH file_path and mask_path contain /deepglobe_v2/valid/
+        file_ok = split_df['file_path'].str.contains(r'[/\\]deepglobe_v2[/\\]valid[/\\]', regex=True, na=False)
+        mask_ok = split_df['mask_path'].str.contains(r'[/\\]deepglobe_v2[/\\]valid[/\\]', regex=True, na=False)
+        
+        # Invalid rows: those where either file_path OR mask_path doesn't match v2 structure
+        invalid_rows = split_df[~(file_ok & mask_ok)]
+        
+        if len(invalid_rows) > 0:
+            print(f"  [WARNING] {len(invalid_rows)} rows in 'valid' split don't use deepglobe_v2/valid/ structure")
+            print(f"  First 3 invalid file_paths:")
+            for path in invalid_rows['file_path'].head(3):
+                print(f"    {path}")
+            print(f"  First 3 invalid mask_paths:")
+            for path in invalid_rows['mask_path'].head(3):
+                print(f"    {path}")
+            print(f"  These paths might still be pointing to old DeepGlobe folders.")
+    
+    if split_name == 'test':
+        # Check that BOTH file_path and mask_path contain /deepglobe_v2/test/
+        file_ok = split_df['file_path'].str.contains(r'[/\\]deepglobe_v2[/\\]test[/\\]', regex=True, na=False)
+        mask_ok = split_df['mask_path'].str.contains(r'[/\\]deepglobe_v2[/\\]test[/\\]', regex=True, na=False)
+        
+        # Invalid rows: those where either file_path OR mask_path doesn't match v2 structure
+        invalid_rows = split_df[~(file_ok & mask_ok)]
+        
+        if len(invalid_rows) > 0:
+            print(f"  [WARNING] {len(invalid_rows)} rows in 'test' split don't use deepglobe_v2/test/ structure")
+            print(f"  First 3 invalid file_paths:")
+            for path in invalid_rows['file_path'].head(3):
+                print(f"    {path}")
+            print(f"  First 3 invalid mask_paths:")
+            for path in invalid_rows['mask_path'].head(3):
+                print(f"    {path}")
+            print(f"  These paths might still be pointing to old DeepGlobe folders.")
+    
+    # Verify no empty mask_paths (all splits must be labeled)
+    empty_masks = split_df['mask_path'].isna() | (split_df['mask_path'] == '')
+    if empty_masks.any():
+        print(f"  [ERROR] {empty_masks.sum()} rows have empty mask_path in '{split_name}' split!")
+        print(f"  All splits must have labeled masks. Check your metadata CSV.")
+        raise ValueError(
+            f"Found {empty_masks.sum()} rows with empty mask_path in '{split_name}' split. "
+            f"All splits must be labeled."
+        )
+    
     print(f"  Split '{split_name}': {len(split_df)} filenames read from metadata")
     
     return split_df

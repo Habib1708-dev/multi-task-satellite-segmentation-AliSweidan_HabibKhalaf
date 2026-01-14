@@ -99,7 +99,7 @@ BASE_CONFIG = {
     "xbd_val_path": "data/processed/xbd/hold",     # Using hold for validation
     
     "metadata_path": "data/metadata",
-    "deepglobe_metadata": "data/metadata/master_registry.csv",
+    "deepglobe_metadata": "data/metadata/deepglobe_v2_registry.csv",  # Updated to use v2 splits
     "xbd_metadata": "data/metadata/xbd_master_registry.csv",
     "normalization_stats_path": "data/metadata/normalization_stats.json",
     
