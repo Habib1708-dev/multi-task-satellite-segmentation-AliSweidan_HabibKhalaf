@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Dict, Any
 
+import numpy as np
 import albumentations as A
 from albumentations.pytorch import ToTensorV2
 
@@ -116,10 +117,17 @@ def get_deepglobe_train_transforms() -> A.Compose:
         A.GaussNoise(p=0.10),
         
         # Normalization using saved statistics
+        # Note: Images are uint8 [0, 255], stats are computed on [0, 1] normalized images
+        # Using max_pixel_value=1.0 means we expect images already in [0, 1] range
+        # So we first convert to float32 and divide by 255.0, then clamp to [0, 1]
+        A.Lambda(
+            image=lambda x, **kwargs: np.clip(x.astype(np.float32) / 255.0, 0.0, 1.0),
+            name="normalize_to_01"
+        ),
         A.Normalize(
             mean=deepglobe_stats['mean'],
             std=deepglobe_stats['std'],
-            max_pixel_value=255.0
+            max_pixel_value=1.0
         ),
         
         # Tensor conversion: image [3, H, W], mask [H, W] int64
@@ -140,10 +148,18 @@ def get_deepglobe_val_transforms() -> A.Compose:
     deepglobe_stats = stats['deepglobe']
     
     return A.Compose([
+        # Normalization using saved statistics
+        # Note: Images are uint8 [0, 255], stats are computed on [0, 1] normalized images
+        # Using max_pixel_value=1.0 means we expect images already in [0, 1] range
+        # So we first convert to float32 and divide by 255.0, then clamp to [0, 1]
+        A.Lambda(
+            image=lambda x, **kwargs: np.clip(x.astype(np.float32) / 255.0, 0.0, 1.0),
+            name="normalize_to_01"
+        ),
         A.Normalize(
             mean=deepglobe_stats['mean'],
             std=deepglobe_stats['std'],
-            max_pixel_value=255.0
+            max_pixel_value=1.0
         ),
         ToTensorV2()
     ])
@@ -187,12 +203,19 @@ def get_xbd_train_transforms() -> A.Compose:
         ),
         
         # Normalization using saved statistics (6-channel mean/std)
-        # Note: xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
+        # Note: Images are uint8 [0, 255], stats are computed on [0, 1] normalized images
+        # Using max_pixel_value=1.0 means we expect images already in [0, 1] range
+        # So we first convert to float32 and divide by 255.0
+        # xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
         # corresponding to [pre_R, pre_G, pre_B, post_R, post_G, post_B]
+        A.Lambda(
+            image=lambda x, **kwargs: (x.astype(np.float32) / 255.0),
+            name="normalize_to_01"
+        ),
         A.Normalize(
             mean=xbd_stats['mean'],
             std=xbd_stats['std'],
-            max_pixel_value=255.0
+            max_pixel_value=1.0
         ),
         
         # Tensor conversion: image [6, H, W], mask [H, W] int64
@@ -214,12 +237,19 @@ def get_xbd_val_transforms() -> A.Compose:
     
     return A.Compose([
         # Normalization using saved statistics (6-channel mean/std)
-        # Note: xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
+        # Note: Images are uint8 [0, 255], stats are computed on [0, 1] normalized images
+        # Using max_pixel_value=1.0 means we expect images already in [0, 1] range
+        # So we first convert to float32 and divide by 255.0, then clamp to [0, 1]
+        # xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
         # corresponding to [pre_R, pre_G, pre_B, post_R, post_G, post_B]
+        A.Lambda(
+            image=lambda x, **kwargs: np.clip(x.astype(np.float32) / 255.0, 0.0, 1.0),
+            name="normalize_to_01"
+        ),
         A.Normalize(
             mean=xbd_stats['mean'],
             std=xbd_stats['std'],
-            max_pixel_value=255.0
+            max_pixel_value=1.0
         ),
         ToTensorV2()
     ])
