@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader
 from typing import Dict, Optional, Tuple
 import os
 from pathlib import Path
+from tqdm import tqdm
 
 from ..models.model import MultiTaskSegmentationModel
 from ..losses.losses import DeepGlobeLoss, XBDLoss
@@ -91,7 +92,10 @@ def train_one_epoch(
     dg_losses = []
     xbd_losses = []
     
-    for step in range(max_steps):
+    # Progress bar for training steps
+    pbar = tqdm(range(max_steps), desc="Training", unit="step", ncols=100)
+    
+    for step in pbar:
         if step % 2 == 0:
             # Even step: DeepGlobe
             try:
@@ -120,6 +124,9 @@ def train_one_epoch(
             optimizer.step()
             
             dg_losses.append(loss.item())
+            # Update progress bar with current loss
+            avg_dg_loss = sum(dg_losses) / len(dg_losses)
+            pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': '---'})
         
         else:
             # Odd step: xBD
@@ -149,7 +156,12 @@ def train_one_epoch(
             optimizer.step()
             
             xbd_losses.append(loss.item())
+            # Update progress bar with current loss
+            avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
+            avg_dg_loss = sum(dg_losses) / len(dg_losses) if dg_losses else 0.0
+            pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': f'{avg_xbd_loss:.4f}'})
     
+    pbar.close()
     return {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
         'xbd_train_loss': sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0,
@@ -183,20 +195,24 @@ def validate(
     
     with torch.no_grad():
         # DeepGlobe validation
-        for images, masks in dg_val:
+        dg_pbar = tqdm(dg_val, desc="Validating DG", unit="batch", leave=False, ncols=80)
+        for images, masks in dg_pbar:
             images = images.to(device)
             masks = masks.to(device)
             
             logits = model.forward('deepglobe', images)
             dg_metrics.update(logits, masks)
+        dg_pbar.close()
         
         # xBD validation
-        for images, masks in xbd_val:
+        xbd_pbar = tqdm(xbd_val, desc="Validating xBD", unit="batch", leave=False, ncols=80)
+        for images, masks in xbd_pbar:
             images = images.to(device)
             masks = masks.to(device)
             
             logits = model.forward('xbd', images)
             xbd_metrics.update(logits, masks)
+        xbd_pbar.close()
     
     # Compute metrics
     dg_results = dg_metrics.compute()

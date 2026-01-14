@@ -15,6 +15,16 @@ import albumentations as A
 from albumentations.pytorch import ToTensorV2
 
 
+def normalize_to_01_clipped(image, **kwargs):
+    """Normalize uint8 image [0, 255] to float32 [0, 1] with clipping."""
+    return np.clip(image.astype(np.float32) / 255.0, 0.0, 1.0)
+
+
+def normalize_to_01(image, **kwargs):
+    """Normalize uint8 image [0, 255] to float32 [0, 1] without clipping."""
+    return image.astype(np.float32) / 255.0
+
+
 def load_normalization_stats() -> Dict[str, Any]:
     """Load normalization statistics from JSON file.
     
@@ -121,7 +131,7 @@ def get_deepglobe_train_transforms() -> A.Compose:
         # Using max_pixel_value=1.0 means we expect images already in [0, 1] range
         # So we first convert to float32 and divide by 255.0, then clamp to [0, 1]
         A.Lambda(
-            image=lambda x, **kwargs: np.clip(x.astype(np.float32) / 255.0, 0.0, 1.0),
+            image=normalize_to_01_clipped,
             name="normalize_to_01"
         ),
         A.Normalize(
@@ -153,7 +163,7 @@ def get_deepglobe_val_transforms() -> A.Compose:
         # Using max_pixel_value=1.0 means we expect images already in [0, 1] range
         # So we first convert to float32 and divide by 255.0, then clamp to [0, 1]
         A.Lambda(
-            image=lambda x, **kwargs: np.clip(x.astype(np.float32) / 255.0, 0.0, 1.0),
+            image=normalize_to_01_clipped,
             name="normalize_to_01"
         ),
         A.Normalize(
@@ -209,7 +219,7 @@ def get_xbd_train_transforms() -> A.Compose:
         # xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
         # corresponding to [pre_R, pre_G, pre_B, post_R, post_G, post_B]
         A.Lambda(
-            image=lambda x, **kwargs: (x.astype(np.float32) / 255.0),
+            image=normalize_to_01,
             name="normalize_to_01"
         ),
         A.Normalize(
@@ -243,7 +253,7 @@ def get_xbd_val_transforms() -> A.Compose:
         # xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
         # corresponding to [pre_R, pre_G, pre_B, post_R, post_G, post_B]
         A.Lambda(
-            image=lambda x, **kwargs: np.clip(x.astype(np.float32) / 255.0, 0.0, 1.0),
+            image=normalize_to_01_clipped,
             name="normalize_to_01"
         ),
         A.Normalize(
