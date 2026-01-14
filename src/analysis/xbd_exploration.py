@@ -8,6 +8,7 @@ Analyzes the processed xBD building damage dataset and generates:
 """
 
 import sys
+import json
 from pathlib import Path
 from typing import Dict, List, Tuple
 from collections import defaultdict
@@ -223,7 +224,9 @@ def main():
 
     data_dir = project_root / "data" / "processed"
     output_figures = project_root / "reports" / "figures" / "xbd"
+    output_json = project_root / "reports" / "json_results" / "xbd"
     output_figures.mkdir(parents=True, exist_ok=True)
+    output_json.mkdir(parents=True, exist_ok=True)
 
     tiers = ["tier1", "tier3", "hold"]
 
@@ -261,6 +264,7 @@ def main():
     # 3. Per-tier stats
     print("\nPer-Tier Statistics:")
     print("-" * 50)
+    tier_stats_dict = {}
     for tier in tiers:
         if tier not in tier_distribution:
             continue
@@ -271,9 +275,22 @@ def main():
         print(f"\n  {tier.upper()}:")
         print(f"    Total pixels: {tier_total:,}")
         print(f"    Approx patches: {num_patches:,}")
+        
+        # Store for JSON
+        tier_stats_dict[tier] = {
+            "total_pixels": int(tier_total),
+            "approx_patches": int(num_patches),
+            "class_distribution": {
+                int(k): int(v) for k, v in tier_dist.items()
+            },
+            "class_distribution_percentages": {
+                int(k): round(v / tier_total * 100, 2) if tier_total > 0 else 0.0
+                for k, v in tier_dist.items()
+            }
+        }
 
     # 4. Disaster type distribution
-    print("\n3. Computing distribution by disaster type...")
+    print("\n4. Computing distribution by disaster type...")
     disaster_distribution = compute_disaster_type_distribution(data_dir, tiers)
 
     print("\nDistribution by Disaster Type:")
@@ -289,7 +306,7 @@ def main():
         print(f"  {disaster_type:15s}: {disaster_total:15,} pixels (damage: {damage_pct:.2f}%)")
 
     # 5. Visualizations
-    print("\n4. Generating visualizations...")
+    print("\n5. Generating visualizations...")
 
     plot_colors = [np.array(XBD_COLORS.get(c, (128, 128, 128))) / 255 for c in sorted(overall_dist.keys())]
 
@@ -316,7 +333,7 @@ def main():
     )
 
     # Sample patches
-    print("\n5. Generating sample patch visualizations...")
+    print("\n5a. Generating sample patch visualizations...")
     image_paths, mask_paths = get_sample_patches(data_dir, "tier1", num_samples=9)
 
     if image_paths:
@@ -396,11 +413,107 @@ def main():
         log_y=True,
     )
 
+    # 7. Save statistics as JSON
+    print("\n7. Saving statistics as JSON...")
+    
+    # Compute tile-level summary statistics
+    tile_summary_stats = {
+        "background_pct": {
+            "mean": float(np.mean(tile_stats["background_pct"])),
+            "std": float(np.std(tile_stats["background_pct"])),
+            "min": float(np.min(tile_stats["background_pct"])),
+            "max": float(np.max(tile_stats["background_pct"])),
+            "count": len(tile_stats["background_pct"])
+        },
+        "nonbackground_pct": {
+            "mean": float(np.mean(tile_stats["nonbackground_pct"])),
+            "std": float(np.std(tile_stats["nonbackground_pct"])),
+            "min": float(np.min(tile_stats["nonbackground_pct"])),
+            "max": float(np.max(tile_stats["nonbackground_pct"])),
+            "count": len(tile_stats["nonbackground_pct"])
+        },
+        "building_pct": {
+            "mean": float(np.mean(tile_stats["building_pct"])),
+            "std": float(np.std(tile_stats["building_pct"])),
+            "min": float(np.min(tile_stats["building_pct"])),
+            "max": float(np.max(tile_stats["building_pct"])),
+            "count": len(tile_stats["building_pct"])
+        },
+        "damaged_pct": {
+            "mean": float(np.mean(tile_stats["damaged_pct"])),
+            "std": float(np.std(tile_stats["damaged_pct"])),
+            "min": float(np.min(tile_stats["damaged_pct"])),
+            "max": float(np.max(tile_stats["damaged_pct"])),
+            "count": len(tile_stats["damaged_pct"])
+        },
+        "building_components": {
+            "mean": float(np.mean(tile_stats["components"])),
+            "std": float(np.std(tile_stats["components"])),
+            "min": int(np.min(tile_stats["components"])),
+            "max": int(np.max(tile_stats["components"])),
+            "count": len(tile_stats["components"])
+        }
+    }
+    
+    # Dominant class distribution
+    dom_counts = defaultdict(int)
+    for c in tile_stats["dominant_class"]:
+        dom_counts[int(c)] += 1
+    
+    # Prepare JSON data
+    json_data = {
+        "dataset": "xBD",
+        "overall_statistics": {
+            "total_pixels": int(total_pixels),
+            "building_pixels": int(building_pixels),
+            "damage_pixels": int(damage_pixels),
+            "building_coverage_percentage": round(building_pixels / total_pixels * 100, 2) if total_pixels > 0 else 0.0,
+            "damage_percentage_of_buildings": round(damage_pixels / building_pixels * 100, 2) if building_pixels > 0 else 0.0,
+            "class_distribution": {
+                int(k): int(v) for k, v in overall_dist.items()
+            },
+            "class_distribution_percentages": {
+                int(k): round(v / total_pixels * 100, 2) if total_pixels > 0 else 0.0
+                for k, v in overall_dist.items()
+            },
+            "class_names": {int(k): v for k, v in XBD_CLASS_NAMES.items()}
+        },
+        "per_tier_statistics": tier_stats_dict,
+        "per_disaster_type_statistics": {
+            k: {
+                "total_pixels": int(sum(v.values())),
+                "class_distribution": {int(ck): int(cv) for ck, cv in v.items()},
+                "class_distribution_percentages": {
+                    int(ck): round(cv / sum(v.values()) * 100, 2) if sum(v.values()) > 0 else 0.0
+                    for ck, cv in v.items()
+                },
+                "damage_percentage": round(
+                    sum(v.get(c, 0) for c in [2, 3, 4]) / sum(v.values()) * 100, 2
+                ) if sum(v.values()) > 0 else 0.0
+            }
+            for k, v in disaster_distribution.items()
+        },
+        "tile_level_statistics": {
+            "summary": tile_summary_stats,
+            "dominant_class_distribution": {
+                int(k): int(v) for k, v in dom_counts.items()
+            }
+        }
+    }
+    
+    # Save JSON
+    json_output_path = output_json / "statistics.json"
+    with open(json_output_path, 'w') as f:
+        json.dump(json_data, f, indent=2)
+    
+    print(f"  Saved JSON statistics to: {json_output_path}")
+    
     print("\n" + "=" * 70)
     print("xBD Exploration Complete!")
     print("=" * 70)
     print("\nOutputs saved to:")
     print(f"  Figures: {output_figures}")
+    print(f"  JSON: {output_json}")
 
 
 if __name__ == "__main__":

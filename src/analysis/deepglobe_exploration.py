@@ -7,12 +7,12 @@ Analyzes the processed DeepGlobe land cover dataset and generates:
 """
 
 import sys
+import json
 from pathlib import Path
 from typing import Dict, List, Tuple
 from collections import defaultdict
 import numpy as np
 import cv2
-from math import log2
 
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent
@@ -21,8 +21,7 @@ sys.path.insert(0, str(project_root))
 from src.analysis.visualization_utils import (
     plot_class_distribution,
     plot_grouped_bar_chart,
-    plot_sample_patches,
-    plot_histogram,
+    plot_sample_patches
 )
 
 # DeepGlobe class definitions
@@ -59,13 +58,6 @@ def compute_class_distribution_from_masks(mask_dir: Path, splits: List[str]) -> 
         Dictionary mapping split to {class_id: pixel_count}
     """
     distribution = {}
-    # Tile-level metrics
-    tile_background_pct = []
-    tile_nonbackground_pct = []
-    tile_dominant_class = []
-    tile_num_classes = []
-    tile_entropy = []
-    tile_diversity = []
     
     for split in splits:
         split_dir = mask_dir / "deepglobe" / split
@@ -88,46 +80,10 @@ def compute_class_distribution_from_masks(mask_dir: Path, splits: List[str]) -> 
             unique, counts = np.unique(mask, return_counts=True)
             for class_id, count in zip(unique, counts):
                 class_counts[int(class_id)] += int(count)
-
-            # Tile-level stats
-            total_pixels = mask.size
-            # Treat Unknown/Void (class 6) as background/ignored pixels
-            bg_pixels = dict(zip(unique, counts)).get(6, 0)
-            nb_pixels = total_pixels - bg_pixels
-            bg_pct = bg_pixels / total_pixels * 100
-            nb_pct = nb_pixels / total_pixels * 100
-            tile_background_pct.append(bg_pct)
-            tile_nonbackground_pct.append(nb_pct)
-
-            # Dominant class
-            dominant = unique[np.argmax(counts)]
-            tile_dominant_class.append(int(dominant))
-
-            # Number of classes
-            tile_num_classes.append(len(unique))
-
-            # Entropy and diversity
-            probs = counts / counts.sum()
-            entropy = -np.sum(probs * np.log2(probs))
-            tile_entropy.append(float(entropy))
-            # Diversity score: normalize by log2(k) where k = number of present classes
-            if len(unique) > 1:
-                diversity = entropy / log2(len(unique))
-            else:
-                diversity = 0.0
-            tile_diversity.append(float(diversity))
         
         distribution[split] = dict(class_counts)
     
-    tile_stats = {
-        "background_pct": tile_background_pct,
-        "nonbackground_pct": tile_nonbackground_pct,
-        "dominant_class": tile_dominant_class,
-        "num_classes": tile_num_classes,
-        "entropy": tile_entropy,
-        "diversity": tile_diversity,
-    }
-    return distribution, tile_stats
+    return distribution
 
 
 def get_sample_patches(mask_dir: Path, split: str, num_samples: int = 9) -> Tuple[List[Path], List[Path]]:
@@ -166,15 +122,17 @@ def main():
     # Set up paths
     data_dir = project_root / "data" / "processed"
     output_figures = project_root / "reports" / "figures" / "deepglobe"
+    output_json = project_root / "reports" / "json_results" / "deepglobe"
     
     # Create output directories
     output_figures.mkdir(parents=True, exist_ok=True)
+    output_json.mkdir(parents=True, exist_ok=True)
     
     splits = ['train', 'valid', 'test']
     
     # 1. Compute class distribution
     print("\n1. Computing class distribution from masks...")
-    distribution, tile_stats = compute_class_distribution_from_masks(data_dir, splits)
+    distribution = compute_class_distribution_from_masks(data_dir, splits)
     
     # 2. Calculate overall distribution
     print("\n2. Calculating overall statistics...")
@@ -196,6 +154,7 @@ def main():
     # 3. Per-split statistics
     print("\nPer-Split Statistics:")
     print("-" * 50)
+    split_stats = {}
     for split in splits:
         if split not in distribution:
             continue
@@ -206,6 +165,19 @@ def main():
         print(f"\n  {split.upper()}:")
         print(f"    Total pixels: {split_total:,}")
         print(f"    Approx patches: {num_patches:,}")
+        
+        # Store for JSON
+        split_stats[split] = {
+            "total_pixels": int(split_total),
+            "approx_patches": int(num_patches),
+            "class_distribution": {
+                int(k): int(v) for k, v in split_dist.items()
+            },
+            "class_distribution_percentages": {
+                int(k): round(v / split_total * 100, 2) if split_total > 0 else 0.0
+                for k, v in split_dist.items()
+            }
+        }
     
     # 4. Generate visualizations
     print("\n3. Generating visualizations...")
@@ -244,58 +216,39 @@ def main():
             color_map=DEEPGLOBE_COLORS
         )
     
-    # 5. Tile-level statistic visualizations
-    print("\n5. Generating tile-level statistics visualizations...")
-    dom = tile_stats["dominant_class"]
-    numc = tile_stats["num_classes"]
-    ent = tile_stats["entropy"]
-    div = tile_stats["diversity"]
-
-    # Dominant class counts
-    dom_counts = defaultdict(int)
-    for c in dom:
-        dom_counts[int(c)] += 1
-    plot_class_distribution(
-        class_counts=dict(dom_counts),
-        class_names=DEEPGLOBE_CLASS_NAMES,
-        title="DeepGlobe - Dominant Class per Tile",
-        output_path=output_figures / "tiles_dominant_class.png",
-    )
-
-    # Discrete bar chart for unique-class counts
-    unique_counts = defaultdict(int)
-    for v in numc:
-        unique_counts[int(v)] += 1
-    unique_class_names = {k: f"{k} unique classes" for k in unique_counts.keys()}
-    plot_class_distribution(
-        class_counts=dict(unique_counts),
-        class_names=unique_class_names,
-        title="DeepGlobe - Unique Classes per Tile (Counts)",
-        output_path=output_figures / "tiles_unique_classes.png",
-    )
-
-    plot_histogram(
-        data=ent,
-        title="DeepGlobe - Tile Entropy",
-        xlabel="Entropy (bits)",
-        output_path=output_figures / "tiles_entropy.png",
-        bins=50,
-    )
-
-    plot_histogram(
-        data=div,
-        title="DeepGlobe - Tile Diversity Score",
-        xlabel="Diversity (normalized entropy)",
-        output_path=output_figures / "tiles_diversity.png",
-        bins=50,
-        xlim=(0, 1),
-    )
-
+    # 5. Save statistics as JSON
+    print("\n5. Saving statistics as JSON...")
+    
+    # Prepare JSON data
+    json_data = {
+        "dataset": "DeepGlobe",
+        "overall_statistics": {
+            "total_pixels": int(total_pixels),
+            "class_distribution": {
+                int(k): int(v) for k, v in overall_dist.items()
+            },
+            "class_distribution_percentages": {
+                int(k): round(v / total_pixels * 100, 2) if total_pixels > 0 else 0.0
+                for k, v in overall_dist.items()
+            },
+            "class_names": {int(k): v for k, v in DEEPGLOBE_CLASS_NAMES.items()}
+        },
+        "per_split_statistics": split_stats
+    }
+    
+    # Save JSON
+    json_output_path = output_json / "statistics.json"
+    with open(json_output_path, 'w') as f:
+        json.dump(json_data, f, indent=2)
+    
+    print(f"  Saved JSON statistics to: {json_output_path}")
+    
     print("\n" + "=" * 70)
     print("DeepGlobe Exploration Complete!")
     print("=" * 70)
     print(f"\nOutputs saved to:")
     print(f"  Figures: {output_figures}")
+    print(f"  JSON: {output_json}")
 
 
 if __name__ == "__main__":
