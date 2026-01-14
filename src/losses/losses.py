@@ -81,16 +81,18 @@ class SoftDiceLoss(nn.Module):
         # Compute Dice per class
         dice_per_class = (2.0 * intersection + self.smooth) / (union + self.smooth)  # [B, C]
         
-        # Average over valid classes (excluding ignore_index class if it's in [0..C-1])
+        # Compute which classes are present in target (after masking ignore pixels)
+        target_sum_per_class = target_flat.sum(dim=2)  # [B, C]
+        present = (target_sum_per_class > 0).float()   # [B, C]
+
+        # Exclude ignore_index class from averaging (if it's a real class id)
         if self.ignore_index is not None and 0 <= self.ignore_index < num_classes:
-            # Exclude ignore_index class from averaging
-            class_mask = torch.ones_like(dice_per_class)  # [B, C]
-            class_mask[:, self.ignore_index] = 0  # Exclude ignore_index class
-            dice_per_class = dice_per_class * class_mask
-            dice = dice_per_class.sum(dim=1) / (class_mask.sum(dim=1) + self.smooth)  # [B]
-        else:
-            # Average over all classes
-            dice = dice_per_class.mean(dim=1)  # [B]
+            present[:, self.ignore_index] = 0.0
+
+        # Average dice over present classes only (per-sample), then batch mean
+        dice_per_class = dice_per_class * present
+        denom = present.sum(dim=1).clamp_min(1.0)  # avoid divide by zero
+        dice = dice_per_class.sum(dim=1) / denom
         
         # Return 1 - dice (loss) averaged over batch
         return (1.0 - dice).mean()
@@ -158,7 +160,7 @@ class FocalLoss(nn.Module):
         
         # Mask out ignore_index pixels and compute mean over valid pixels only
         focal_loss = focal_loss * valid_mask.float()  # [B, H, W]
-        valid_count = valid_mask.sum()
+        valid_count = valid_mask.float().sum()
         if valid_count > 0:
             return focal_loss.sum() / valid_count
         else:
