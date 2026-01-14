@@ -32,6 +32,13 @@ class DeepGlobeDataset(Dataset):
         self.metadata_df = metadata_df.reset_index(drop=True)
         self.split = split
         
+        # Log dataset initialization
+        print(f"    DeepGlobeDataset({split}): {len(self.metadata_df)} tiles loaded")
+        
+        # NOTE: No filtering based on ignore_index ratio is performed here.
+        # If filtering was done during preprocessing, it should have been done before
+        # creating the metadata CSV. All tiles in metadata_df are included.
+        
         if transform is None:
             if split == 'train':
                 self.transform = get_deepglobe_train_transforms()

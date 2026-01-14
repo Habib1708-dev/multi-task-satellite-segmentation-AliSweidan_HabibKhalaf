@@ -65,6 +65,57 @@ def main():
         traceback.print_exc()
         return 1
     
+    # CRITICAL: Validate DeepGlobe validation DataLoader integrity before training
+    print("\n[Pre-Training Validation Check]")
+    print(f"  DeepGlobe val DataLoader: {len(dg_val)} batches")
+    print(f"  DeepGlobe val dataset: {len(dg_val.dataset)} samples")
+    
+    # Hard-fail if validation DataLoader is empty
+    assert len(dg_val) > 0, (
+        f"DeepGlobe validation DataLoader is EMPTY (len={len(dg_val)})! "
+        f"Cannot proceed with training. Check metadata CSV and dataset filtering."
+    )
+    
+    # Fetch one batch from dg_val to verify sample integrity
+    print("\n[Sample Integrity Check]")
+    try:
+        dg_val_iter = iter(dg_val)
+        sample_images, sample_masks = next(dg_val_iter)
+        
+        print(f"  Sample image shape: {sample_images.shape}")
+        print(f"  Sample mask shape: {sample_masks.shape}")
+        
+        # Check mask values
+        unique_mask_values = torch.unique(sample_masks)
+        print(f"  Unique mask values: {unique_mask_values.tolist()}")
+        
+        # Verify masks contain valid classes (0-5), not only ignore_index=6
+        valid_classes = unique_mask_values[(unique_mask_values >= 0) & (unique_mask_values <= 5)]
+        ignore_pixels = (sample_masks == 6).sum().item()
+        total_pixels = sample_masks.numel()
+        ignore_ratio = ignore_pixels / total_pixels if total_pixels > 0 else 0.0
+        
+        print(f"  Valid classes present (0-5): {valid_classes.tolist()}")
+        print(f"  Ignore pixels (class 6): {ignore_pixels}/{total_pixels} ({ignore_ratio*100:.2f}%)")
+        
+        if len(valid_classes) == 0:
+            print(f"  [WARN] No valid classes (0-5) found in validation sample! Only ignore_index=6 present.")
+        elif ignore_ratio > 0.9:
+            print(f"  [WARN] High ignore_index ratio ({ignore_ratio*100:.2f}%) - may cause empty confusion matrix")
+        else:
+            print(f"  [OK] Sample integrity verified - valid classes present")
+            
+    except StopIteration:
+        raise RuntimeError(
+            "Failed to fetch sample batch from DeepGlobe validation DataLoader! "
+            "DataLoader appears to be empty despite len() > 0."
+        )
+    except Exception as e:
+        print(f"  [WARN] Sample integrity check failed: {e}")
+        import traceback
+        traceback.print_exc()
+        # Don't fail training, but warn user
+    
     # Create model
     print("\nCreating model...")
     try:

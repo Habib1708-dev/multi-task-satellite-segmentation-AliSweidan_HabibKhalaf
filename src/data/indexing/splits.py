@@ -86,6 +86,7 @@ def get_deepglobe_split(
         
     Raises:
         ValueError: If split_name is not valid
+        FileNotFoundError: If metadata file doesn't exist
     """
     valid_splits = ['train', 'valid', 'test']
     if split_name not in valid_splits:
@@ -93,8 +94,31 @@ def get_deepglobe_split(
     
     df = load_deepglobe_metadata(metadata_path)
     
+    # Log available splits in metadata
+    if 'split' in df.columns:
+        available_splits = df['split'].unique().tolist()
+        split_counts = df['split'].value_counts().to_dict()
+        print(f"  Available splits in metadata: {split_counts}")
+    else:
+        raise ValueError("Metadata CSV missing 'split' column!")
+    
     # Filter by split column
     split_df = df[df['split'] == split_name].copy()
+    
+    # Verify split file is not empty (especially critical for validation)
+    if len(split_df) == 0:
+        print(f"  [ERROR] Split '{split_name}' contains ZERO samples!")
+        print(f"  Available splits: {available_splits}")
+        print(f"  Total samples in metadata: {len(df)}")
+        if split_name == 'valid':
+            raise ValueError(
+                f"DeepGlobe validation split is EMPTY! "
+                f"This will cause validation loop to never execute and mIoU=0.0. "
+                f"Check your metadata CSV and ensure 'split' column contains 'valid' entries. "
+                f"Available splits: {available_splits}"
+            )
+    
+    print(f"  Split '{split_name}': {len(split_df)} filenames read from metadata")
     
     return split_df
 

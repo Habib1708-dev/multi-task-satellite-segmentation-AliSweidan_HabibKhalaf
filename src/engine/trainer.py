@@ -189,6 +189,15 @@ def validate(
     """
     model.eval()
     
+    # CRITICAL: Fail fast if DeepGlobe validation DataLoader is empty
+    assert len(dg_val) > 0, (
+        f"DeepGlobe validation DataLoader is EMPTY (len={len(dg_val)})! "
+        f"This will cause validation loop to never execute and mIoU=0.0. "
+        f"Dataset length: {len(dg_val.dataset)}, Batch size: {dg_val.batch_size}"
+    )
+    
+    print(f"\n[Validation] DeepGlobe val batches: {len(dg_val)}, Dataset samples: {len(dg_val.dataset)}")
+    
     # Initialize metric accumulators
     dg_metrics = MetricAccumulator('deepglobe', num_classes=7, ignore_index=6)
     xbd_metrics = MetricAccumulator('xbd', num_classes=5, ignore_index=None)
@@ -196,7 +205,9 @@ def validate(
     with torch.no_grad():
         # DeepGlobe validation
         dg_pbar = tqdm(dg_val, desc="Validating DG", unit="batch", leave=False, ncols=80)
+        batch_count = 0
         for batch_idx, (images, masks) in enumerate(dg_pbar):
+            batch_count += 1
             images = images.to(device)
             masks = masks.to(device)
             
@@ -237,6 +248,16 @@ def validate(
                 # Check 6: Prediction distribution
                 pred_counts = torch.bincount(pred_dg.flatten(), minlength=7)
                 print(f"[DEBUG DG] Prediction distribution: {pred_counts.tolist()}")
+        
+        # Verify validation loop executed
+        if batch_count == 0:
+            raise RuntimeError(
+                "DeepGlobe validation loop executed ZERO batches! "
+                "This indicates the DataLoader is empty or broken. "
+                f"DataLoader length: {len(dg_val)}, Dataset length: {len(dg_val.dataset)}"
+            )
+        
+        print(f"[DEBUG DG] Validation loop processed {batch_count} batches")
         dg_pbar.close()
         
         # xBD validation
