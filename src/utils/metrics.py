@@ -36,6 +36,7 @@ class ConfusionMatrix:
             dtype=torch.int64,
             device=device
         )
+        self._warned_empty = False  # Flag to print warning only once
     
     def update(self, pred: torch.Tensor, target: torch.Tensor):
         """Update confusion matrix with predictions and targets.
@@ -49,10 +50,20 @@ class ConfusionMatrix:
         target_flat = target.flatten()
         
         # Filter out ignore_index if specified
+        # CRITICAL: Only filter based on target (ground truth) ignore_index.
+        # If model predicts ignore_index on valid GT pixels, it counts as an error.
+        # ignore_index is a property of ground-truth labels, not predictions.
         if self.ignore_index is not None:
             valid_mask = target_flat != self.ignore_index
             pred_flat = pred_flat[valid_mask]
             target_flat = target_flat[valid_mask]
+        
+        # Safety check: warn if no valid pixels remain after filtering
+        if pred_flat.numel() == 0:
+            if not self._warned_empty:
+                print(f"[WARN] ConfusionMatrix.update(): 0 valid pixels after ignore filtering (ignore_index={self.ignore_index}).")
+                self._warned_empty = True
+            return  # Nothing to accumulate
         
         # Ensure predictions are in valid range
         pred_flat = torch.clamp(pred_flat, 0, self.num_classes - 1)
@@ -74,6 +85,7 @@ class ConfusionMatrix:
     def reset(self):
         """Reset confusion matrix to zeros."""
         self.confusion_matrix.zero_()
+        self._warned_empty = False  # Reset warning flag
     
     def compute_iou_per_class(self) -> torch.Tensor:
         """Compute IoU (Intersection over Union) per class.
@@ -373,6 +385,12 @@ class MetricAccumulator:
             logits: Model output logits [N, C, H, W]
             target: Ground truth class indices [N, H, W]
         """
+        # Shape assertions for debugging
+        assert logits.dim() == 4, f"Expected logits [N,C,H,W], got {logits.shape}"
+        assert target.dim() == 3, f"Expected masks [N,H,W], got {target.shape}"
+        assert logits.shape[0] == target.shape[0], f"Batch size mismatch: logits {logits.shape[0]} vs target {target.shape[0]}"
+        assert logits.shape[2:] == target.shape[1:], f"Spatial size mismatch: logits {logits.shape[2:]} vs target {target.shape[1:]}"
+        
         pred = get_predicted_classes(logits)
         self.confusion_matrix.update(pred.cpu(), target.cpu())
     

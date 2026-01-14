@@ -196,12 +196,47 @@ def validate(
     with torch.no_grad():
         # DeepGlobe validation
         dg_pbar = tqdm(dg_val, desc="Validating DG", unit="batch", leave=False, ncols=80)
-        for images, masks in dg_pbar:
+        for batch_idx, (images, masks) in enumerate(dg_pbar):
             images = images.to(device)
             masks = masks.to(device)
             
             logits = model.forward('deepglobe', images)
             dg_metrics.update(logits, masks)
+            
+            # Debug instrumentation (only for first batch to avoid spam)
+            if batch_idx == 0:
+                # Check 1: Unique values in ground truth masks
+                unique_gt = torch.unique(masks)
+                print(f"\n[DEBUG DG] Batch 0 - Unique GT mask values: {unique_gt.tolist()}")
+                
+                # Check 2: Unique values in predictions (argmax)
+                pred_dg = torch.argmax(logits, dim=1)
+                unique_pred = torch.unique(pred_dg)
+                print(f"[DEBUG DG] Batch 0 - Unique prediction values: {unique_pred.tolist()}")
+                
+                # Check 3: Percentage of ignore_index pixels
+                total_pixels = masks.numel()
+                ignore_pixels = (masks == 6).sum().item()
+                ignore_percent = 100.0 * ignore_pixels / total_pixels
+                print(f"[DEBUG DG] Batch 0 - Ignore pixels: {ignore_pixels}/{total_pixels} ({ignore_percent:.2f}%)")
+                
+                # Check 4: Invalid class IDs outside [0-6]
+                invalid_mask = (masks < 0) | (masks > 6)
+                invalid_count = invalid_mask.sum().item()
+                if invalid_count > 0:
+                    invalid_values = torch.unique(masks[invalid_mask])
+                    print(f"[DEBUG DG] ⚠️ WARNING: {invalid_count} pixels with invalid class IDs: {invalid_values.tolist()}")
+                else:
+                    print(f"[DEBUG DG] ✓ All mask values in valid range [0-6]")
+                
+                # Check 5: Valid pixels after filtering ignore_index
+                valid_mask = masks != 6
+                valid_pixels = valid_mask.sum().item()
+                print(f"[DEBUG DG] Valid pixels (after filtering ignore_index=6): {valid_pixels}/{total_pixels} ({100.0*valid_pixels/total_pixels:.2f}%)")
+                
+                # Check 6: Prediction distribution
+                pred_counts = torch.bincount(pred_dg.flatten(), minlength=7)
+                print(f"[DEBUG DG] Prediction distribution: {pred_counts.tolist()}")
         dg_pbar.close()
         
         # xBD validation
@@ -217,6 +252,12 @@ def validate(
     # Compute metrics
     dg_results = dg_metrics.compute()
     xbd_results = xbd_metrics.compute()
+    
+    # Final debug checks for DeepGlobe
+    cm_final = dg_metrics.confusion_matrix.get_confusion_matrix()
+    print(f"\n[DEBUG DG FINAL] Total confusion matrix sum: {cm_final.sum().item()}")
+    print(f"[DEBUG DG FINAL] Confusion matrix:\n{cm_final}")
+    print(f"[DEBUG DG FINAL] Per-class IoU (before mean): {dg_metrics.confusion_matrix.compute_iou_per_class().tolist()}")
     
     return {
         'dg_mIoU': dg_results['mIoU'],
@@ -292,10 +333,11 @@ def train_multi_task(
     
     # Training loop
     global_step = 0
+    # Initialize to -1.0 to match CheckpointManager (ensures 0.0 metrics trigger first save)
     best_scores = {
-        'dg_mIoU': 0.0,
-        'xbd_iou_destroyed': 0.0,
-        'combined': 0.0
+        'dg_mIoU': -1.0,
+        'xbd_iou_destroyed': -1.0,
+        'combined': -1.0
     }
     
     # Log BN freeze status once at the start
@@ -355,9 +397,11 @@ class CheckpointManager:
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         
-        self.best_dg_miou = 0.0
-        self.best_xbd_destroyed = 0.0
-        self.best_combined = 0.0
+        # Initialize to -1.0 so that 0.0 metrics trigger first checkpoint save
+        # This ensures pilot runs always produce checkpoint files
+        self.best_dg_miou = -1.0
+        self.best_xbd_destroyed = -1.0
+        self.best_combined = -1.0
     
     def save_checkpoints(
         self,
