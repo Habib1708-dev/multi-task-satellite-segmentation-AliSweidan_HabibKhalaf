@@ -5,13 +5,14 @@ import random
 import numpy as np
 import torch
 import pandas as pd
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from torch.utils.data import DataLoader
 from pathlib import Path
 from typing import Tuple, Optional
 
 from .dataset import DeepGlobeDataset, XBDDataset
 from .indexing.splits import get_deepglobe_split, get_xbd_split
-from .sampling import parse_pixel_distribution, compute_damage_ratios, compute_sample_weight
+from .sampling.sampling import parse_pixel_distribution, get_xbd_bucket
+from .sampling.bucket_sampler import BucketBatchSampler
 
 
 def worker_init_fn(worker_id: int, seed: int):
@@ -25,47 +26,6 @@ def worker_init_fn(worker_id: int, seed: int):
     np.random.seed(worker_seed)
     random.seed(worker_seed)
     torch.manual_seed(worker_seed)
-
-
-def create_xbd_weights_from_dataframe(df) -> torch.Tensor:
-    """Create weights array directly from dataset dataframe.
-    
-    This ensures indices align 1:1 with the dataset.
-    
-    Args:
-        df: DataFrame with 'pixel_distribution' column
-    
-    Returns:
-        Tensor of weights for WeightedRandomSampler
-    """
-    weights = []
-    
-    for idx, row in df.iterrows():
-        try:
-            # Parse pixel distribution with defensive fallback
-            pixel_dist_str = row.get('pixel_distribution', '{}')
-            if pd.isna(pixel_dist_str) or pixel_dist_str == '':
-                # Default weight for missing/invalid data
-                weight = 1.0
-            else:
-                pixel_dist = parse_pixel_distribution(pixel_dist_str)
-                # Check if parsed dict is empty (prevents division by zero in compute_damage_ratios)
-                if not pixel_dist:
-                    # Empty dict means no pixel data - use default weight
-                    weight = 1.0
-                else:
-                    # Compute ratios
-                    damage_ratio, severe_ratio, _ = compute_damage_ratios(pixel_dist)
-                    # Compute weight
-                    weight = compute_sample_weight(damage_ratio, severe_ratio)
-        except Exception:
-            # Catch all exceptions (ValueError, KeyError, TypeError, AttributeError, etc.)
-            # Fallback to default weight if anything fails
-            weight = 1.0
-        
-        weights.append(weight)
-    
-    return torch.tensor(weights, dtype=torch.float32)
 
 
 def create_dataloaders(
@@ -83,8 +43,8 @@ def create_dataloaders(
         deepglobe_metadata_path: Optional path to DeepGlobe metadata CSV
         xbd_metadata_path: Optional path to xBD metadata CSV
         seed: Random seed for reproducibility. If None, no deterministic seeding.
-            Note: Even with seed set, WeightedRandomSampler + multi-worker + Albumentations
-            transforms may still have slight variations due to OpenCV internals and GPU operations.
+            Note: Even with seed set, multi-worker + Albumentations transforms may still have
+            slight variations due to OpenCV internals and GPU operations.
             Expect approximate reproducibility, not bit-identical runs.
     
     Returns:
@@ -123,6 +83,7 @@ def create_dataloaders(
     # Load xBD splits
     print("\n[xBD Split Loading]")
     xbd_train_df = get_xbd_split('train', xbd_metadata_path)
+    xbd_train_df = xbd_train_df.reset_index(drop=True)  # Ensure 0-based indexing
     print(f"  Train split: {len(xbd_train_df)} samples loaded")
     xbd_val_df = get_xbd_split('val', xbd_metadata_path)
     print(f"  Validation split: {len(xbd_val_df)} samples loaded")
@@ -147,15 +108,111 @@ def create_dataloaders(
     xbd_val_dataset = XBDDataset(xbd_val_df, split='val')
     print(f"  xBD val dataset: {len(xbd_val_dataset)} samples")
     
-    # Create xBD weighted sampler directly from dataset dataframe
-    # This ensures indices align 1:1 (weights[i] corresponds to dataset[i])
-    xbd_weights = create_xbd_weights_from_dataframe(xbd_train_df)
-    xbd_sampler = WeightedRandomSampler(
-        weights=xbd_weights,
-        num_samples=len(xbd_train_df),
-        replacement=True,
+    # Build bucket indices for xBD train dataset
+    print("\n[xBD Bucket Sampling Setup]")
+    
+    # Confirm tier3-only training
+    if 'tier' in xbd_train_df.columns:
+        unique_tiers = xbd_train_df['tier'].unique()
+        tier_set = set(unique_tiers)
+        print(f"  Training tiers: {unique_tiers.tolist()}")
+        if tier_set != {"tier3"}:
+            print(f"    [WARN] Expected only tier3, but found: {tier_set}")
+    else:
+        print("    [WARN] 'tier' column not found in xbd_train_df")
+    
+    empty_idx = []
+    building_idx = []
+    damage_idx = []
+    destroyed_idx = []
+    
+    # Build bucket indices using xbd_train_df (already reset_index'd above)
+    for dataset_idx, (_, row) in enumerate(xbd_train_df.iterrows()):
+        try:
+            pixel_dist_str = row.get('pixel_distribution', '{}')
+            if pd.isna(pixel_dist_str) or pixel_dist_str == '':
+                # Default to empty bucket for missing data
+                empty_idx.append(dataset_idx)
+            else:
+                pixel_dist = parse_pixel_distribution(pixel_dist_str)
+                if not pixel_dist:
+                    # Empty dict means no pixel data - empty bucket
+                    empty_idx.append(dataset_idx)
+                else:
+                    bucket_name, is_destroyed = get_xbd_bucket(pixel_dist)
+                    if bucket_name == "empty":
+                        empty_idx.append(dataset_idx)
+                    elif bucket_name == "building":
+                        building_idx.append(dataset_idx)
+                    elif bucket_name == "damage":
+                        damage_idx.append(dataset_idx)
+                        if is_destroyed:
+                            destroyed_idx.append(dataset_idx)
+                    else:
+                        # Fallback: treat as empty
+                        empty_idx.append(dataset_idx)
+        except Exception as e:
+            # Fallback: treat as empty on any error
+            print(f"    [WARN] Failed to categorize sample {dataset_idx}: {e}")
+            empty_idx.append(dataset_idx)
+    
+    # Print bucket sizes
+    total_tiles = len(empty_idx) + len(building_idx) + len(damage_idx)
+    print(f"  Bucket sizes (total={total_tiles}):")
+    print(f"    Empty: {len(empty_idx)} ({100*len(empty_idx)/max(1, total_tiles):.1f}%)")
+    print(f"    Building: {len(building_idx)} ({100*len(building_idx)/max(1, total_tiles):.1f}%)")
+    print(f"    Damage: {len(damage_idx)} ({100*len(damage_idx)/max(1, total_tiles):.1f}%)")
+    print(f"    Destroyed: {len(destroyed_idx)} ({100*len(destroyed_idx)/max(1, len(damage_idx)):.1f}% of damage)")
+    
+    # Calculate steps per epoch
+    steps_per_epoch = max(1, len(xbd_train_df) // batch_size)
+    
+    # Create bucket batch sampler
+    xbd_batch_sampler = BucketBatchSampler(
+        empty_idx=empty_idx,
+        building_idx=building_idx,
+        damage_idx=damage_idx,
+        destroyed_idx=destroyed_idx if len(destroyed_idx) > 0 else None,
+        batch_size=batch_size,
+        empty_frac=0.10,
+        building_frac=0.60,
+        damage_frac=0.30,
+        destroyed_boost=0.50,
+        steps_per_epoch=steps_per_epoch,
         generator=generator
     )
+    
+    # Verify bucket sampling ratios (sample first ~100 indices)
+    print("\n[xBD Bucket Sampling Verification]")
+    sample_indices = []
+    sampler_iter = iter(xbd_batch_sampler)
+    for _ in range(min(100, len(xbd_batch_sampler))):
+        try:
+            batch = next(sampler_iter)
+            sample_indices.extend(batch)
+        except StopIteration:
+            break
+    
+    if len(sample_indices) > 0:
+        # Create sets for fast membership checks
+        empty_set = set(empty_idx)
+        building_set = set(building_idx)
+        damage_set = set(damage_idx)
+        destroyed_set = set(destroyed_idx)
+        
+        # Count bucket distribution in sampled indices
+        sampled_empty = sum(1 for idx in sample_indices if idx in empty_set)
+        sampled_building = sum(1 for idx in sample_indices if idx in building_set)
+        sampled_damage = sum(1 for idx in sample_indices if idx in damage_set)
+        sampled_destroyed = sum(1 for idx in sample_indices if idx in destroyed_set)
+        
+        total_sampled = len(sample_indices)
+        print(f"  Sampled {total_sampled} indices from first batches:")
+        print(f"    Empty: {sampled_empty} ({100*sampled_empty/total_sampled:.1f}%)")
+        print(f"    Building: {sampled_building} ({100*sampled_building/total_sampled:.1f}%)")
+        print(f"    Damage: {sampled_damage} ({100*sampled_damage/total_sampled:.1f}%)")
+        print(f"    Destroyed (within damage): {sampled_destroyed} ({100*sampled_destroyed/max(1, sampled_damage):.1f}% of damage)")
+    print()
     
     # Create DataLoaders
     dg_train = DataLoader(
@@ -179,8 +236,7 @@ def create_dataloaders(
     
     xbd_train = DataLoader(
         xbd_train_dataset,
-        batch_size=batch_size,
-        sampler=xbd_sampler,  # xBD train: WeightedRandomSampler
+        batch_sampler=xbd_batch_sampler,  # xBD train: BucketBatchSampler
         num_workers=num_workers,
         pin_memory=True if torch.cuda.is_available() else False,
         worker_init_fn=worker_init

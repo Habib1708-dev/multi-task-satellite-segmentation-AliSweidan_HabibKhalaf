@@ -1,4 +1,4 @@
-# src/data/sampling.py
+# src/data/sampling/sampling.py
 """
 Sampling strategies for handling class imbalance in xBD dataset.
 
@@ -115,6 +115,46 @@ def filter_extreme_background(
     return True
 
 
+def get_xbd_bucket(pixel_dist_dict: dict) -> Tuple[str, bool]:
+    """Determine xBD bucket category for a tile based on pixel distribution.
+    
+    Bucket rules:
+    - empty: total_building == 0 (classes 1..4 all zero)
+    - building: building_pixels > 0 but damage_pixels == 0 (class 1 > 0, classes 2/3/4 == 0)
+    - damage: any of classes 2/3/4 > 0
+    - destroyed: class 4 > 0 (subset of damage bucket)
+    
+    Args:
+        pixel_dist_dict: Dictionary mapping class IDs to pixel counts.
+                        xBD classes: 0=Background, 1=No Damage, 2=Minor, 3=Major, 4=Destroyed
+    
+    Returns:
+        Tuple of (bucket_name, is_destroyed):
+        - bucket_name: "empty", "building", or "damage"
+        - is_destroyed: True if class 4 > 0, False otherwise
+    """
+    # Extract pixel counts for each class (default to 0 if not present)
+    no_damage = pixel_dist_dict.get(1, 0)
+    minor = pixel_dist_dict.get(2, 0)
+    major = pixel_dist_dict.get(3, 0)
+    destroyed = pixel_dist_dict.get(4, 0)
+    
+    # Compute totals
+    total_building = no_damage + minor + major + destroyed
+    damage_pixels = minor + major + destroyed
+    
+    # Check for destroyed (class 4 > 0)
+    is_destroyed = destroyed > 0
+    
+    # Determine bucket
+    if total_building == 0:
+        return "empty", is_destroyed
+    elif damage_pixels == 0:
+        return "building", is_destroyed
+    else:
+        return "damage", is_destroyed
+
+
 def load_xbd_registry(registry_path: Optional[Path] = None) -> pd.DataFrame:
     """Load xBD master registry CSV file.
     
@@ -125,9 +165,9 @@ def load_xbd_registry(registry_path: Optional[Path] = None) -> pd.DataFrame:
         DataFrame with xBD metadata.
     """
     if registry_path is None:
-        # Path resolution: from src/data/sampling.py to root/data/metadata/xbd_master_registry.csv
+        # Path resolution: from src/data/sampling/sampling.py to root/data/metadata/xbd_master_registry.csv
         registry_path = (
-            Path(__file__).parent.parent.parent 
+            Path(__file__).parent.parent.parent.parent 
             / "data" / "metadata" / "xbd_master_registry.csv"
         )
     
@@ -151,6 +191,10 @@ def create_xbd_weighted_sampler(
     generator: Optional[torch.Generator] = None
 ) -> Tuple[WeightedRandomSampler, List[int]]:
     """Create a weighted random sampler for xBD training data.
+    
+    NOTE: Legacy alternative method; not used when BucketBatchSampler is enabled.
+    This function is kept for backward compatibility but is superseded by bucket-based
+    smart sampling in BucketBatchSampler.
     
     Reads xbd_master_registry.csv and computes weights based on damage severity:
     - Severe damage (major + destroyed): weight = 6.0
@@ -253,6 +297,10 @@ def get_xbd_sampler(
 ) -> WeightedRandomSampler:
     """Convenience function to get xBD weighted sampler (returns only sampler).
     
+    NOTE: Legacy alternative method; not used when BucketBatchSampler is enabled.
+    This function is kept for backward compatibility but is superseded by bucket-based
+    smart sampling in BucketBatchSampler.
+    
     This is a simplified interface that returns only the sampler, discarding
     the valid_indices. Use create_xbd_weighted_sampler if you need the indices.
     
@@ -280,4 +328,3 @@ def get_xbd_sampler(
         generator=generator
     )
     return sampler
-
