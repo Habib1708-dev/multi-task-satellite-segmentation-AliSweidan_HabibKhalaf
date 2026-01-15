@@ -23,6 +23,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from src.data.dataloaders import create_dataloaders
 from src.models.model import MultiTaskSegmentationModel
 from src.engine.trainer import train_multi_task
+from src.losses.losses import compute_dg_class_weights
+from configs.base_config import BASE_CONFIG
 
 
 def main():
@@ -31,12 +33,14 @@ def main():
     print("PILOT TRAINING RUN")
     print("=" * 70)
     print("\nConfiguration:")
-    print("  - num_epochs: 2")
+    print("  - num_epochs: 3 (2 warmup + 1 multi-task)")
     print("  - max_steps_per_epoch: 50")
     print("  - batch_size: 2")
     print("  - num_workers: 0")
     print("  - encoder_pretrained: True")
     print("  - checkpoint_dir: checkpoints/pilot_run/")
+    print("  - use_curriculum: True (warmup_epochs=2)")
+    print("  - dg_class_weights: Enabled")
     print("=" * 70)
     
     # Device
@@ -98,10 +102,22 @@ def main():
         print(f"  Valid classes present (0-5): {valid_classes.tolist()}")
         print(f"  Ignore pixels (class 6): {ignore_pixels}/{total_pixels} ({ignore_ratio*100:.2f}%)")
         
-        if len(valid_classes) == 0:
-            print(f"  [WARN] No valid classes (0-5) found in validation sample! Only ignore_index=6 present.")
-        elif ignore_ratio > 0.9:
-            print(f"  [WARN] High ignore_index ratio ({ignore_ratio*100:.2f}%) - may cause empty confusion matrix")
+        # CRITICAL: Check if GT masks are all ignore_index
+        if len(unique_mask_values) == 1 and unique_mask_values[0] == 6:
+            raise ValueError(
+                f"CRITICAL ERROR: All GT mask pixels are ignore_index (6)! "
+                f"This will cause confusion matrix sum = 0 and mIoU = 0.0. "
+                f"Check mask preprocessing - masks may not be correctly converted from RGB to class IDs."
+            )
+        elif len(valid_classes) == 0:
+            raise ValueError(
+                f"CRITICAL ERROR: No valid classes (0-5) found in validation sample! "
+                f"Only ignore_index=6 present. This will cause confusion matrix sum = 0. "
+                f"Check mask preprocessing - masks may not be correctly converted from RGB to class IDs."
+            )
+        elif ignore_ratio > 0.95:
+            print(f"  [WARN] Very high ignore_index ratio ({ignore_ratio*100:.2f}%) - may cause empty confusion matrix")
+            print(f"  [WARN] Proceeding, but validation metrics may be unreliable")
         else:
             print(f"  [OK] Sample integrity verified - valid classes present")
             
@@ -110,6 +126,9 @@ def main():
             "Failed to fetch sample batch from DeepGlobe validation DataLoader! "
             "DataLoader appears to be empty despite len() > 0."
         )
+    except ValueError as e:
+        # Re-raise ValueError (our critical errors)
+        raise
     except Exception as e:
         print(f"  [WARN] Sample integrity check failed: {e}")
         import traceback
@@ -139,6 +158,41 @@ def main():
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     print(f"\nCheckpoint directory: {checkpoint_dir.absolute()}")
     
+    # Compute DeepGlobe class weights from config
+    print("\nComputing DeepGlobe class weights...")
+    dg_class_weights = None
+    if BASE_CONFIG.get("dg_use_class_weights", True):
+        dg_class_weights = compute_dg_class_weights(
+            class_percentages=BASE_CONFIG["dg_class_percentages"],
+            scheme=BASE_CONFIG.get("dg_weight_scheme", "log_inv"),
+            k=BASE_CONFIG.get("dg_weight_k", 1.02),
+            device=device
+        )
+        print(f"  Class weights computed: {dg_class_weights.tolist()}")
+    else:
+        print("  Class weights disabled in config")
+    
+    # Get curriculum parameters from config
+    use_curriculum = BASE_CONFIG.get("use_curriculum", True)
+    warmup_epochs = BASE_CONFIG.get("warmup_epochs", 2)
+    warmup_steps_per_epoch = BASE_CONFIG.get("warmup_steps_per_epoch", None)
+    validate_xbd_during_warmup = BASE_CONFIG.get("validate_xbd_during_warmup", False)
+    save_combined_during_warmup = BASE_CONFIG.get("save_combined_during_warmup", False)
+    
+    # Pilot run: 3 epochs (2 warmup + 1 multi-task) to test Stage B
+    num_epochs = 3
+    max_steps_per_epoch = 50
+    
+    # If warmup_steps_per_epoch is None but max_steps_per_epoch is set, use it for warmup
+    if warmup_steps_per_epoch is None and max_steps_per_epoch is not None:
+        warmup_steps_per_epoch = max_steps_per_epoch
+    
+    if use_curriculum:
+        print(f"\nCurriculum training enabled:")
+        print(f"  Warm-up epochs: {warmup_epochs}")
+        print(f"  Multi-task epochs: {num_epochs - warmup_epochs}")
+        print(f"  Warm-up steps per epoch: {warmup_steps_per_epoch}")
+    
     # Run training
     print("\n" + "=" * 70)
     print("STARTING TRAINING")
@@ -151,13 +205,19 @@ def main():
             dg_val=dg_val,
             xbd_train=xbd_train,
             xbd_val=xbd_val,
-            num_epochs=2,
+            num_epochs=num_epochs,
             device=device,
             checkpoint_dir=checkpoint_dir,
             seed=42,
             lr=3e-4,
             weight_decay=1e-4,
-            max_steps_per_epoch=50  # Limited steps for pilot run
+            max_steps_per_epoch=max_steps_per_epoch,  # Limited steps for pilot run
+            use_curriculum=use_curriculum,
+            warmup_epochs=warmup_epochs,
+            warmup_steps_per_epoch=warmup_steps_per_epoch,
+            validate_xbd_during_warmup=validate_xbd_during_warmup,
+            save_combined_during_warmup=save_combined_during_warmup,
+            dg_class_weights=dg_class_weights
         )
         
         print("\n" + "=" * 70)
@@ -174,19 +234,35 @@ def main():
         traceback.print_exc()
         return 1
     
-    # Verify checkpoints
+    # Verify checkpoints (stage-aware)
     print("\n" + "=" * 70)
     print("VERIFYING CHECKPOINTS")
     print("=" * 70)
     
-    checkpoint_files = [
-        checkpoint_dir / "best_dg_miou.pth",
-        checkpoint_dir / "best_xbd_destroyed.pth",
-        checkpoint_dir / "best_combined.pth"
-    ]
+    # Determine expected checkpoints based on curriculum stage
+    num_epochs_pilot = 3  # Pilot uses 3 epochs
+    warmup_epochs = BASE_CONFIG.get("warmup_epochs", 2)
+    use_curriculum = BASE_CONFIG.get("use_curriculum", True)
+    
+    # If warmup_epochs >= num_epochs, only DG checkpoint is expected
+    # Otherwise, all 3 checkpoints are expected after Stage B starts
+    if use_curriculum and warmup_epochs >= num_epochs_pilot:
+        expected_checkpoints = [
+            checkpoint_dir / "best_dg_miou.pth"
+        ]
+        print(f"[Stage-aware] Only warm-up ran (warmup_epochs={warmup_epochs} >= num_epochs={num_epochs_pilot})")
+        print(f"[Stage-aware] Expected: best_dg_miou.pth only")
+    else:
+        expected_checkpoints = [
+            checkpoint_dir / "best_dg_miou.pth",
+            checkpoint_dir / "best_xbd_destroyed.pth",
+            checkpoint_dir / "best_combined.pth"
+        ]
+        print(f"[Stage-aware] Multi-task stage ran")
+        print(f"[Stage-aware] Expected: all 3 checkpoints")
     
     all_exist = True
-    for ckpt_file in checkpoint_files:
+    for ckpt_file in expected_checkpoints:
         if ckpt_file.exists():
             # Check file size (should be > 0)
             size_mb = ckpt_file.stat().st_size / (1024 * 1024)
@@ -207,10 +283,20 @@ def main():
             print(f"[FAIL] {ckpt_file.name} not found")
             all_exist = False
     
+    # Check for unexpected checkpoints (should not exist if only warm-up ran)
+    if use_curriculum and warmup_epochs >= num_epochs_pilot:
+        unexpected_checkpoints = [
+            checkpoint_dir / "best_xbd_destroyed.pth",
+            checkpoint_dir / "best_combined.pth"
+        ]
+        for ckpt_file in unexpected_checkpoints:
+            if ckpt_file.exists():
+                print(f"[INFO] {ckpt_file.name} exists but was not expected (warm-up only)")
+    
     if all_exist:
-        print("\n[OK] All checkpoints verified successfully!")
+        print("\n[OK] All expected checkpoints verified successfully!")
     else:
-        print("\n[WARN] Some checkpoints are missing or invalid")
+        print("\n[WARN] Some expected checkpoints are missing or invalid")
     
     print("\n" + "=" * 70)
     print("PILOT RUN COMPLETE")

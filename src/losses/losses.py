@@ -16,6 +16,8 @@ Rationale for Dice + Focal Loss:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from typing import Optional, Dict
+import math
 
 
 class SoftDiceLoss(nn.Module):
@@ -175,10 +177,66 @@ class FocalLoss(nn.Module):
             return torch.tensor(0.0, device=logits.device, dtype=logits.dtype, requires_grad=True)
 
 
+def compute_dg_class_weights(
+    class_percentages: Dict[int, float],
+    scheme: str = "log_inv",
+    k: float = 1.02,
+    device: Optional[torch.device] = None
+) -> torch.Tensor:
+    """Compute DeepGlobe class weights from class percentages.
+    
+    Args:
+        class_percentages: Dict mapping class_id (0-6) to percentage (0-100)
+        scheme: Weight computation scheme ("log_inv" or "inv_norm")
+        k: Parameter for log_inv scheme
+        device: Device to create tensor on (None = CPU)
+    
+    Returns:
+        Weight tensor of shape [7] with weights for classes 0-6
+        Weight[6] is set to 0.0 (ignore_index, won't affect loss)
+    """
+    num_classes = 7
+    weights = torch.zeros(num_classes, dtype=torch.float32, device=device)
+    
+    # Extract percentages for classes 0-5 (ignore class 6)
+    p_values = []
+    eps = 1e-6  # Epsilon for clamping and division safety
+    for c in range(6):
+        p_c = class_percentages.get(c, 0.0) / 100.0  # Convert percentage to fraction
+        p_c = max(p_c, eps)  # Clamp to avoid division edge cases
+        p_values.append(p_c)
+    
+    if scheme == "log_inv":
+        # Log inverse: w_c = 1 / log(k + p_c)
+        # Using math.log for Python float computation, then convert to tensor
+        raw_weights = [1.0 / math.log(k + p_c) for p_c in p_values]
+    elif scheme == "inv_norm":
+        # Inverse frequency with clipping
+        raw_weights = [1.0 / (p_c + eps) for p_c in p_values]
+        # Clip max weight to 5.0
+        raw_weights = [min(w, 5.0) for w in raw_weights]
+    else:
+        raise ValueError(f"Unknown weight scheme: {scheme}")
+    
+    # Normalize weights: divide by mean so average weight is ~1
+    mean_weight = sum(raw_weights) / len(raw_weights)
+    normalized_weights = [w / mean_weight for w in raw_weights]
+    
+    # Assign to tensor (classes 0-5)
+    for c in range(6):
+        weights[c] = float(normalized_weights[c])
+    
+    # Set weight[6] = 0.0 (ignore_index, won't affect loss)
+    weights[6] = 0.0
+    
+    return weights
+
+
 class DeepGlobeLoss(nn.Module):
     """Combined loss for DeepGlobe task.
     
     Default: CE + 0.5*Dice (Focal OFF by default)
+    Supports class-weighted CrossEntropy for handling class imbalance.
     """
     
     def __init__(
@@ -188,7 +246,11 @@ class DeepGlobeLoss(nn.Module):
         use_focal: bool = False,
         focal_weight: float = 0.0,
         focal_gamma: float = 2.0,
-        focal_alpha: float = None
+        focal_alpha: float = None,
+        dg_use_class_weights: bool = True,
+        dg_class_weights: Optional[torch.Tensor] = None,
+        dg_weight_scheme: str = "log_inv",
+        dg_weight_k: float = 1.02
     ):
         """Initialize DeepGlobeLoss.
         
@@ -199,16 +261,44 @@ class DeepGlobeLoss(nn.Module):
             focal_weight: Weight for Focal loss component
             focal_gamma: Gamma parameter for Focal loss
             focal_alpha: Alpha parameter for Focal loss (None = no alpha)
+            dg_use_class_weights: Whether to use class weights for CE loss
+            dg_class_weights: Explicit class weights tensor (length 7). If None, weights
+                             are computed from dg_class_percentages using dg_weight_scheme
+            dg_weight_scheme: Weight computation scheme ("log_inv" or "inv_norm")
+            dg_weight_k: Parameter for log_inv scheme (used in 1/log(k + p_c))
         """
         super().__init__()
         self.use_dice = use_dice
         self.dice_weight = dice_weight
         self.use_focal = use_focal
         self.focal_weight = focal_weight
+        self.dg_use_class_weights = dg_use_class_weights
+        self.dg_weight_scheme = dg_weight_scheme
+        self.dg_weight_k = dg_weight_k
         
-        # Initialize loss components
-        self.ce_loss = nn.CrossEntropyLoss(ignore_index=6)
+        # Safety checks for class weights
+        if dg_class_weights is not None:
+            # Assert: must be a 1D tensor of length 7
+            assert isinstance(dg_class_weights, torch.Tensor), \
+                f"dg_class_weights must be a torch.Tensor, got {type(dg_class_weights)}"
+            assert dg_class_weights.dim() == 1, \
+                f"dg_class_weights must be 1D tensor, got shape {dg_class_weights.shape}"
+            assert dg_class_weights.shape[0] == 7, \
+                f"dg_class_weights must have length 7, got length {dg_class_weights.shape[0]}"
+            
+            # Ensure weight[6] == 0.0 (ignore_index=6)
+            if dg_class_weights[6].item() != 0.0:
+                dg_class_weights = dg_class_weights.clone()
+                dg_class_weights[6] = 0.0
         
+        # Store class weights as registered buffer (device-safe, moves with model.to(device))
+        # Only register buffer when we have a real tensor (registering None is unsafe)
+        if dg_use_class_weights and dg_class_weights is not None:
+            self.register_buffer("ce_weight", dg_class_weights)
+        else:
+            self.ce_weight = None
+        
+        # Initialize loss components (CE will use functional API with weight parameter)
         if self.use_dice:
             self.dice_loss = SoftDiceLoss(ignore_index=6)
         
@@ -225,7 +315,10 @@ class DeepGlobeLoss(nn.Module):
         Returns:
             Scalar loss tensor
         """
-        loss = self.ce_loss(logits, target)
+        # Use functional cross-entropy with weight parameter (device-safe via registered buffer)
+        # self.ce_weight is a registered buffer, so it automatically moves with model.to(device)
+        ce_loss = F.cross_entropy(logits, target, weight=self.ce_weight, ignore_index=6)
+        loss = ce_loss
         
         if self.use_dice:
             loss = loss + self.dice_weight * self.dice_loss(logits, target)

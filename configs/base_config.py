@@ -110,5 +110,40 @@ BASE_CONFIG = {
     # xBD: train = tier3 only, validation = hold, tier1 excluded from training
     "xbd_train_tiers": ["tier3"],
     "xbd_val_tiers": ["hold"],
+    
+    # ============================================================================
+    # DEEPGLOBE CLASS WEIGHTING CONFIGURATION
+    # ============================================================================
+    
+    # DeepGlobe class percentages (from dataset statistics)
+    # Format: {class_id: percentage}
+    # Classes: 0=Urban, 1=Agriculture, 2=Rangeland, 3=Forest, 4=Water, 5=Barren, 6=Unknown/Ignore
+    "dg_class_percentages": {
+        0: 10.8,   # Urban
+        1: 57.74,  # Agriculture (dominant)
+        2: 8.48,   # Rangeland
+        3: 11.16,  # Forest
+        4: 3.32,   # Water (rare)
+        5: 8.45,   # Barren
+        6: 0.05    # Unknown/Ignore (will be set to weight 0.0)
+    },
+    
+    # Class weighting for DeepGlobe CrossEntropyLoss
+    "dg_use_class_weights": True,      # Enable class-weighted CE loss
+    "dg_weight_scheme": "log_inv",      # Options: "log_inv" or "inv_norm"
+    "dg_weight_k": 1.02,                # Parameter for log_inv scheme
+    
+    # ============================================================================
+    # CURRICULUM TRAINING CONFIGURATION
+    # ============================================================================
+    
+    # Two-stage curriculum training:
+    # Stage A (warm-up): DeepGlobe-only training for N epochs
+    # Stage B: Multi-task alternating DG/xBD training
+    "use_curriculum": True,              # Enable curriculum training
+    "warmup_epochs": 2,                 # Number of warm-up epochs (Stage A)
+    "warmup_steps_per_epoch": None,     # Optional override for DG-only epoch length (None = full epoch)
+    "validate_xbd_during_warmup": False, # Run xBD validation during warm-up (default: False)
+    "save_combined_during_warmup": False # Save combined checkpoint during warm-up (default: False)
 }
 

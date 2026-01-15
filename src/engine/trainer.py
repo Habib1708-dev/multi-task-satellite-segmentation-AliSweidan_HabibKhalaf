@@ -53,6 +53,79 @@ def freeze_batchnorm(model: nn.Module) -> int:
     return count
 
 
+def train_one_epoch_dg_only(
+    model: MultiTaskSegmentationModel,
+    dg_train: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    dg_loss_fn: nn.Module,
+    device: torch.device,
+    max_steps: Optional[int] = None
+) -> Dict[str, float]:
+    """Train for one epoch with DeepGlobe-only batches (warm-up stage).
+    
+    Args:
+        model: Multi-task segmentation model
+        dg_train: DeepGlobe training DataLoader
+        optimizer: Optimizer
+        dg_loss_fn: DeepGlobe loss function
+        device: Device to train on
+        max_steps: Maximum number of training steps. If None, uses len(dg_train)
+    
+    Returns:
+        Dictionary with training losses
+    """
+    model.train()
+    bn_count = freeze_batchnorm(model)  # Freeze BN for small batch sizes
+    
+    # Set default epoch length if not provided
+    if max_steps is None:
+        max_steps = len(dg_train)
+    
+    dg_iter = iter(dg_train)
+    dg_losses = []
+    
+    # Progress bar for training steps
+    pbar = tqdm(range(max_steps), desc="Training (DG-only)", unit="step", ncols=100)
+    
+    for step in pbar:
+        try:
+            images, masks = next(dg_iter)
+        except StopIteration:
+            dg_iter = iter(dg_train)
+            images, masks = next(dg_iter)
+        
+        images = images.to(device)
+        masks = masks.to(device)
+        
+        # Forward
+        logits = model.forward('deepglobe', images)
+        loss = dg_loss_fn(logits, masks)
+        
+        # Check for NaN/Inf (hard error for pilot safety)
+        if not torch.isfinite(loss):
+            raise RuntimeError(
+                f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}. "
+                "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
+            )
+        
+        # Backward
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        
+        dg_losses.append(loss.item())
+        # Update progress bar with current loss
+        avg_dg_loss = sum(dg_losses) / len(dg_losses)
+        pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}'})
+    
+    pbar.close()
+    return {
+        'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
+        'steps': max_steps,
+        'bn_frozen_count': bn_count
+    }
+
+
 def train_one_epoch(
     model: MultiTaskSegmentationModel,
     dg_train: DataLoader,
@@ -174,15 +247,17 @@ def validate(
     model: MultiTaskSegmentationModel,
     dg_val: DataLoader,
     xbd_val: DataLoader,
-    device: torch.device
+    device: torch.device,
+    run_xbd: bool = True
 ) -> Dict[str, float]:
-    """Run validation for both tasks.
+    """Run validation for both tasks (or DG-only if run_xbd=False).
     
     Args:
         model: Multi-task segmentation model
         dg_val: DeepGlobe validation DataLoader
         xbd_val: xBD validation DataLoader
         device: Device to validate on
+        run_xbd: Whether to run xBD validation (default: True)
     
     Returns:
         Dictionary with validation metrics
@@ -196,11 +271,15 @@ def validate(
         f"Dataset length: {len(dg_val.dataset)}, Batch size: {dg_val.batch_size}"
     )
     
-    print(f"\n[Validation] DeepGlobe val batches: {len(dg_val)}, Dataset samples: {len(dg_val.dataset)}")
+    if run_xbd:
+        print(f"\n[Validation] DeepGlobe val batches: {len(dg_val)}, Dataset samples: {len(dg_val.dataset)}")
+    else:
+        print(f"\n[Validation (DG-only)] DeepGlobe val batches: {len(dg_val)}, Dataset samples: {len(dg_val.dataset)}")
     
     # Initialize metric accumulators
     dg_metrics = MetricAccumulator('deepglobe', num_classes=7, ignore_index=6)
-    xbd_metrics = MetricAccumulator('xbd', num_classes=5, ignore_index=None)
+    if run_xbd:
+        xbd_metrics = MetricAccumulator('xbd', num_classes=5, ignore_index=None)
     
     with torch.no_grad():
         # DeepGlobe validation
@@ -212,6 +291,30 @@ def validate(
             masks = masks.to(device)
             
             logits = model.forward('deepglobe', images)
+            
+            # CRITICAL: Check if batch has any valid pixels after filtering ignore_index
+            valid_mask = masks != 6
+            valid_pixels = valid_mask.sum().item()
+            total_pixels = masks.numel()
+            
+            if valid_pixels == 0:
+                # Get sample paths for debugging
+                batch_indices = list(range(batch_idx * dg_val.batch_size, 
+                                          min((batch_idx + 1) * dg_val.batch_size, len(dg_val.dataset))))
+                sample_paths = []
+                for i in batch_indices:
+                    if i < len(dg_val.dataset.metadata_df):
+                        row = dg_val.dataset.metadata_df.iloc[i]
+                        sample_paths.append(str(Path(row['mask_path'])))
+                
+                raise RuntimeError(
+                    f"CRITICAL ERROR: Batch {batch_idx} has ZERO valid pixels after filtering ignore_index=6! "
+                    f"This will cause confusion matrix sum = 0 and mIoU = 0.0. "
+                    f"Total pixels: {total_pixels}, Valid pixels: {valid_pixels}. "
+                    f"Unique mask values: {torch.unique(masks).tolist()}. "
+                    f"Sample mask paths: {sample_paths[:3]}"
+                )
+            
             dg_metrics.update(logits, masks)
             
             # Debug instrumentation (only for first batch to avoid spam)
@@ -260,33 +363,42 @@ def validate(
         print(f"[DEBUG DG] Validation loop processed {batch_count} batches")
         dg_pbar.close()
         
-        # xBD validation
-        xbd_pbar = tqdm(xbd_val, desc="Validating xBD", unit="batch", leave=False, ncols=80)
-        for images, masks in xbd_pbar:
-            images = images.to(device)
-            masks = masks.to(device)
-            
-            logits = model.forward('xbd', images)
-            xbd_metrics.update(logits, masks)
-        xbd_pbar.close()
+        # xBD validation (only if run_xbd=True)
+        if run_xbd:
+            xbd_pbar = tqdm(xbd_val, desc="Validating xBD", unit="batch", leave=False, ncols=80)
+            for images, masks in xbd_pbar:
+                images = images.to(device)
+                masks = masks.to(device)
+                
+                logits = model.forward('xbd', images)
+                xbd_metrics.update(logits, masks)
+            xbd_pbar.close()
     
     # Compute metrics
     dg_results = dg_metrics.compute()
-    xbd_results = xbd_metrics.compute()
     
-    # Final debug checks for DeepGlobe
-    cm_final = dg_metrics.confusion_matrix.get_confusion_matrix()
-    print(f"\n[DEBUG DG FINAL] Total confusion matrix sum: {cm_final.sum().item()}")
-    print(f"[DEBUG DG FINAL] Confusion matrix:\n{cm_final}")
-    print(f"[DEBUG DG FINAL] Per-class IoU (before mean): {dg_metrics.confusion_matrix.compute_iou_per_class().tolist()}")
-    
-    return {
-        'dg_mIoU': dg_results['mIoU'],
-        'xbd_iou_destroyed': xbd_results['iou_destroyed'],
-        'xbd_iou_macro': xbd_results['iou_macro'],
-        **dg_results,
-        **{f'xbd_{k}': v for k, v in xbd_results.items()}
-    }
+    if run_xbd:
+        xbd_results = xbd_metrics.compute()
+        
+        # Final debug checks for DeepGlobe
+        cm_final = dg_metrics.confusion_matrix.get_confusion_matrix()
+        print(f"\n[DEBUG DG FINAL] Total confusion matrix sum: {cm_final.sum().item()}")
+        print(f"[DEBUG DG FINAL] Confusion matrix:\n{cm_final}")
+        print(f"[DEBUG DG FINAL] Per-class IoU (before mean): {dg_metrics.confusion_matrix.compute_iou_per_class().tolist()}")
+        
+        return {
+            'dg_mIoU': dg_results['mIoU'],
+            'xbd_iou_destroyed': xbd_results['iou_destroyed'],
+            'xbd_iou_macro': xbd_results['iou_macro'],
+            **dg_results,
+            **{f'xbd_{k}': v for k, v in xbd_results.items()}
+        }
+    else:
+        # DG-only mode (warm-up stage)
+        return {
+            'dg_mIoU': dg_results['mIoU'],
+            **dg_results
+        }
 
 
 def train_multi_task(
@@ -301,9 +413,15 @@ def train_multi_task(
     seed: int = 42,
     lr: float = 3e-4,
     weight_decay: float = 1e-4,
-    max_steps_per_epoch: Optional[int] = None
+    max_steps_per_epoch: Optional[int] = None,
+    use_curriculum: bool = True,
+    warmup_epochs: int = 2,
+    warmup_steps_per_epoch: Optional[int] = None,
+    validate_xbd_during_warmup: bool = False,
+    save_combined_during_warmup: bool = False,
+    dg_class_weights: Optional[torch.Tensor] = None
 ) -> Dict[str, float]:
-    """Main training loop for multi-task segmentation.
+    """Main training loop for multi-task segmentation with optional curriculum training.
     
     Args:
         model: Multi-task segmentation model
@@ -318,6 +436,12 @@ def train_multi_task(
         lr: Learning rate
         weight_decay: Weight decay
         max_steps_per_epoch: Maximum steps per epoch (None = full epoch)
+        use_curriculum: Enable two-stage curriculum training
+        warmup_epochs: Number of warm-up epochs (Stage A: DG-only)
+        warmup_steps_per_epoch: Optional override for DG-only epoch length
+        validate_xbd_during_warmup: Run xBD validation during warm-up
+        save_combined_during_warmup: Save combined checkpoint during warm-up
+        dg_class_weights: Pre-computed class weights tensor for DeepGlobe CE loss
     
     Returns:
         Dictionary with final best scores
@@ -329,13 +453,20 @@ def train_multi_task(
     model = model.to(device)
     
     # Initialize loss functions with explicit defaults
-    # DeepGlobe: CE + 0.5*Dice (Focal OFF by default)
+    # DeepGlobe: CE + 0.5*Dice (Focal OFF by default), with optional class weights
     dg_loss_fn = DeepGlobeLoss(
         use_dice=True,
         dice_weight=0.5,
         use_focal=False,
-        focal_weight=0.0
+        focal_weight=0.0,
+        dg_use_class_weights=(dg_class_weights is not None),
+        dg_class_weights=dg_class_weights
     )
+    
+    # Print class weights if used
+    if dg_class_weights is not None:
+        print(f"\nDG CE class weights: {dg_class_weights.tolist()}")
+    
     # xBD: CE + 0.5*Dice + 0.5*Focal (Focal ON for rare Destroyed class)
     xbd_loss_fn = XBDLoss(
         use_dice=True,
@@ -367,41 +498,92 @@ def train_multi_task(
     print(f"BatchNorm frozen: {bn_count} layers set to eval()")
     
     for epoch in range(1, num_epochs + 1):
-        print(f"\nEpoch {epoch}/{num_epochs}")
+        is_warmup = use_curriculum and epoch <= warmup_epochs
         
-        # Train
-        train_metrics = train_one_epoch(
-            model, dg_train, xbd_train, optimizer,
-            dg_loss_fn, xbd_loss_fn, device, max_steps_per_epoch
-        )
-        global_step += train_metrics.get('steps', 0)
-        
-        print(f"  Train - DG Loss: {train_metrics['dg_train_loss']:.4f}, "
-              f"xBD Loss: {train_metrics['xbd_train_loss']:.4f}")
-        
-        # Validate
-        val_metrics = validate(model, dg_val, xbd_val, device)
-        
-        print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
-              f"xBD IoU_destroyed: {val_metrics['xbd_iou_destroyed']:.4f}, "
-              f"xBD macro IoU: {val_metrics['xbd_iou_macro']:.4f}")
-        
-        # Compute combined score
-        combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
-        print(f"  Combined score: {combined_score:.4f}")
-        
-        # Update best scores BEFORE saving checkpoints (so checkpoint contains correct best_scores)
-        if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
-            best_scores['dg_mIoU'] = val_metrics['dg_mIoU']
-        if val_metrics['xbd_iou_destroyed'] > best_scores['xbd_iou_destroyed']:
-            best_scores['xbd_iou_destroyed'] = val_metrics['xbd_iou_destroyed']
-        if combined_score > best_scores['combined']:
-            best_scores['combined'] = combined_score
-        
-        # Save checkpoints (with updated best_scores)
-        checkpoint_manager.save_checkpoints(
-            model, optimizer, epoch, global_step, val_metrics, best_scores
-        )
+        if is_warmup:
+            print(f"\n[Stage A warmup] Epoch {epoch}/{num_epochs}")
+            
+            # Stage A: DeepGlobe-only training
+            # If warmup_steps_per_epoch is None but max_steps_per_epoch is set, use it for warmup
+            warmup_max_steps = warmup_steps_per_epoch
+            if warmup_max_steps is None and max_steps_per_epoch is not None:
+                warmup_max_steps = max_steps_per_epoch
+            train_metrics = train_one_epoch_dg_only(
+                model, dg_train, optimizer,
+                dg_loss_fn, device, warmup_max_steps
+            )
+            global_step += train_metrics.get('steps', 0)
+            
+            print(f"  Train - DG Loss: {train_metrics['dg_train_loss']:.4f}")
+            
+            # Validate (DG-only or full if validate_xbd_during_warmup=True)
+            if validate_xbd_during_warmup:
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True)
+                print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
+                      f"xBD IoU_destroyed: {val_metrics.get('xbd_iou_destroyed', -1.0):.4f}, "
+                      f"xBD macro IoU: {val_metrics.get('xbd_iou_macro', -1.0):.4f}")
+            else:
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False)
+                print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}")
+            
+            # Update best scores
+            if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
+                best_scores['dg_mIoU'] = val_metrics['dg_mIoU']
+            
+            if validate_xbd_during_warmup:
+                if 'xbd_iou_destroyed' in val_metrics and val_metrics['xbd_iou_destroyed'] > best_scores['xbd_iou_destroyed']:
+                    best_scores['xbd_iou_destroyed'] = val_metrics['xbd_iou_destroyed']
+                if 'xbd_iou_macro' in val_metrics:
+                    combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
+                    if save_combined_during_warmup and combined_score > best_scores['combined']:
+                        best_scores['combined'] = combined_score
+            
+            # Save checkpoints (with warm-up awareness)
+            checkpoint_manager.save_checkpoints(
+                model, optimizer, epoch, global_step, val_metrics, best_scores,
+                is_warmup=True,
+                validate_xbd_during_warmup=validate_xbd_during_warmup,
+                save_combined_during_warmup=save_combined_during_warmup
+            )
+        else:
+            print(f"\n[Stage B multi-task] Epoch {epoch}/{num_epochs}")
+            
+            # Stage B: Multi-task alternating training
+            train_metrics = train_one_epoch(
+                model, dg_train, xbd_train, optimizer,
+                dg_loss_fn, xbd_loss_fn, device, max_steps_per_epoch
+            )
+            global_step += train_metrics.get('steps', 0)
+            
+            print(f"  Train - DG Loss: {train_metrics['dg_train_loss']:.4f}, "
+                  f"xBD Loss: {train_metrics['xbd_train_loss']:.4f}")
+            
+            # Validate (full multi-task)
+            val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True)
+            
+            print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
+                  f"xBD IoU_destroyed: {val_metrics['xbd_iou_destroyed']:.4f}, "
+                  f"xBD macro IoU: {val_metrics['xbd_iou_macro']:.4f}")
+            
+            # Compute combined score
+            combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
+            print(f"  Combined score: {combined_score:.4f}")
+            
+            # Update best scores BEFORE saving checkpoints (so checkpoint contains correct best_scores)
+            if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
+                best_scores['dg_mIoU'] = val_metrics['dg_mIoU']
+            if val_metrics['xbd_iou_destroyed'] > best_scores['xbd_iou_destroyed']:
+                best_scores['xbd_iou_destroyed'] = val_metrics['xbd_iou_destroyed']
+            if combined_score > best_scores['combined']:
+                best_scores['combined'] = combined_score
+            
+            # Save checkpoints (with updated best_scores)
+            checkpoint_manager.save_checkpoints(
+                model, optimizer, epoch, global_step, val_metrics, best_scores,
+                is_warmup=False,
+                validate_xbd_during_warmup=False,
+                save_combined_during_warmup=False
+            )
     
     return best_scores
 
@@ -431,7 +613,10 @@ class CheckpointManager:
         epoch: int,
         global_step: int,
         val_metrics: Dict[str, float],
-        best_scores: Dict[str, float]
+        best_scores: Dict[str, float],
+        is_warmup: bool = False,
+        validate_xbd_during_warmup: bool = False,
+        save_combined_during_warmup: bool = False
     ):
         """Save checkpoints if new best scores are achieved.
         
@@ -442,8 +627,11 @@ class CheckpointManager:
             global_step: Current global step
             val_metrics: Current validation metrics
             best_scores: Dictionary tracking best scores
+            is_warmup: Whether we're in warm-up stage (DG-only)
+            validate_xbd_during_warmup: Whether to validate xBD during warm-up
+            save_combined_during_warmup: Whether to save combined checkpoint during warm-up
         """
-        # Checkpoint 1: Best DeepGlobe mIoU
+        # Checkpoint 1: Best DeepGlobe mIoU (always saved)
         if val_metrics['dg_mIoU'] > self.best_dg_miou:
             self.best_dg_miou = val_metrics['dg_mIoU']
             self._save_checkpoint(
@@ -451,22 +639,30 @@ class CheckpointManager:
                 'best_dg_miou.pth', 'dg_mIoU'
             )
         
-        # Checkpoint 2: Best xBD IoU_destroyed
-        if val_metrics['xbd_iou_destroyed'] > self.best_xbd_destroyed:
-            self.best_xbd_destroyed = val_metrics['xbd_iou_destroyed']
-            self._save_checkpoint(
-                model, optimizer, epoch, global_step, val_metrics, best_scores,
-                'best_xbd_destroyed.pth', 'xbd_iou_destroyed'
-            )
+        # During warm-up, only save xBD/combined if explicitly enabled
+        if is_warmup and not validate_xbd_during_warmup:
+            # Skip xBD checkpoints during warm-up (no xBD metrics available)
+            return
         
-        # Checkpoint 3: Best combined score
-        combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
-        if combined_score > self.best_combined:
-            self.best_combined = combined_score
-            self._save_checkpoint(
-                model, optimizer, epoch, global_step, val_metrics, best_scores,
-                'best_combined.pth', 'combined'
-            )
+        # Checkpoint 2: Best xBD IoU_destroyed (only if xBD metrics available)
+        if 'xbd_iou_destroyed' in val_metrics:
+            if val_metrics['xbd_iou_destroyed'] > self.best_xbd_destroyed:
+                self.best_xbd_destroyed = val_metrics['xbd_iou_destroyed']
+                self._save_checkpoint(
+                    model, optimizer, epoch, global_step, val_metrics, best_scores,
+                    'best_xbd_destroyed.pth', 'xbd_iou_destroyed'
+                )
+        
+        # Checkpoint 3: Best combined score (only if xBD metrics available and enabled)
+        if 'xbd_iou_macro' in val_metrics:
+            if not is_warmup or save_combined_during_warmup:
+                combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
+                if combined_score > self.best_combined:
+                    self.best_combined = combined_score
+                    self._save_checkpoint(
+                        model, optimizer, epoch, global_step, val_metrics, best_scores,
+                        'best_combined.pth', 'combined'
+                    )
     
     def _save_checkpoint(
         self,
