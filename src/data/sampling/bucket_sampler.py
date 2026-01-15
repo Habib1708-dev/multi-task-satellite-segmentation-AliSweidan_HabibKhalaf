@@ -166,6 +166,12 @@ class BucketBatchSampler(Sampler):
         if self.destroyed_idx:
             destroyed_set = set(self.destroyed_idx)
             self.non_destroyed_damage_idx = [idx for idx in self.damage_idx if idx not in destroyed_set]
+            
+            # Debug sanity check: verify destroyed_idx is subset of damage_idx (already validated above)
+            # and compute destroyed ratio
+            destroyed_ratio_in_damage = len(self.destroyed_idx) / max(1, len(self.damage_idx))
+            print(f"    [BucketSampler] Destroyed ratio in damage bucket: {destroyed_ratio_in_damage:.3f} "
+                  f"({len(self.destroyed_idx)}/{len(self.damage_idx)})")
         else:
             self.non_destroyed_damage_idx = self.damage_idx.copy()
     
@@ -213,46 +219,58 @@ class BucketBatchSampler(Sampler):
             yield batch_indices
     
     def _sample_damage_with_boost(self, n: int) -> List[int]:
-        """Sample from damage bucket with destroyed boost.
+        """Sample from damage bucket with destroyed boost using probabilistic method.
+        
+        For each of the n samples:
+        - With probability destroyed_boost, pick from destroyed_idx (if non-empty)
+        - Else pick from non_destroyed_damage_idx (if non-empty)
+        - If one list is empty, fall back to the other.
+        
+        This ensures destroyed_boost works correctly even for small n (e.g., n=1).
         
         Args:
             n: Number of samples to draw
         
         Returns:
-            List of indices from damage bucket
+            List of exactly n indices from damage bucket
         """
         if n == 0:
             return []
         
-        # Calculate how many should come from destroyed subset
-        n_destroyed = round(n * self.destroyed_boost)
-        n_non_destroyed = n - n_destroyed
-        
         samples = []
         
-        # Sample from destroyed subset if available
-        if n_destroyed > 0 and len(self.destroyed_idx) > 0:
-            destroyed_samples = self._sample_with_replacement(
-                self.destroyed_idx,
-                n_destroyed
-            )
-            samples.extend(destroyed_samples)
+        # Check availability of both subsets
+        has_destroyed = len(self.destroyed_idx) > 0
+        has_non_destroyed = len(self.non_destroyed_damage_idx) > 0
         
-        # Sample remaining from non-destroyed damage (or all damage if no destroyed available)
-        if n_non_destroyed > 0:
-            if len(self.non_destroyed_damage_idx) > 0:
-                non_destroyed_samples = self._sample_with_replacement(
-                    self.non_destroyed_damage_idx,
-                    n_non_destroyed
-                )
-                samples.extend(non_destroyed_samples)
-            elif len(self.damage_idx) > 0:
-                # Fallback: sample from all damage if non-destroyed is empty
-                non_destroyed_samples = self._sample_with_replacement(
-                    self.damage_idx,
-                    n_non_destroyed
-                )
-                samples.extend(non_destroyed_samples)
+        # If neither subset is available, fall back to all damage
+        if not has_destroyed and not has_non_destroyed:
+            if len(self.damage_idx) > 0:
+                return self._sample_with_replacement(self.damage_idx, n)
+            else:
+                return []
+        
+        # If only one subset is available, use it for all samples
+        if not has_destroyed:
+            return self._sample_with_replacement(self.non_destroyed_damage_idx, n)
+        if not has_non_destroyed:
+            return self._sample_with_replacement(self.destroyed_idx, n)
+        
+        # Both subsets available: use probabilistic sampling
+        for _ in range(n):
+            # Generate random float in [0, 1)
+            if self.generator is not None:
+                # Use torch generator for reproducibility
+                rand_val = torch.rand(1, generator=self.generator).item()
+            else:
+                # Use Python random
+                rand_val = random.random()
+            
+            # With probability destroyed_boost, pick from destroyed
+            if rand_val < self.destroyed_boost:
+                samples.append(self._sample_one(self.destroyed_idx))
+            else:
+                samples.append(self._sample_one(self.non_destroyed_damage_idx))
         
         return samples
     

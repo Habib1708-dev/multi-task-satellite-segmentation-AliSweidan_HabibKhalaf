@@ -184,6 +184,27 @@ def create_dataloaders(
     
     # Verify bucket sampling ratios (sample first ~100 indices)
     print("\n[xBD Bucket Sampling Verification]")
+    
+    # Print computed per-batch counts
+    print(f"  Per-batch allocation (batch_size={batch_size}):")
+    print(f"    Empty: {xbd_batch_sampler.empty_per_batch} "
+          f"(target: {xbd_batch_sampler.empty_frac:.1%})")
+    print(f"    Building: {xbd_batch_sampler.building_per_batch} "
+          f"(target: {xbd_batch_sampler.building_frac:.1%})")
+    print(f"    Damage: {xbd_batch_sampler.damage_per_batch} "
+          f"(target: {xbd_batch_sampler.damage_frac:.1%})")
+    
+    # Warn if batch_size is too small to realize empty_frac
+    if xbd_batch_sampler.empty_per_batch == 0 and xbd_batch_sampler.empty_frac > 0:
+        print(f"    [WARN] empty_per_batch=0 but empty_frac={xbd_batch_sampler.empty_frac:.1%}. "
+              f"Batch size {batch_size} is too small to realize empty fraction.")
+    
+    # Warn if damage_per_batch is very small (destroyed boost may not be visible in small samples)
+    if xbd_batch_sampler.damage_per_batch <= 1:
+        print(f"    [INFO] damage_per_batch={xbd_batch_sampler.damage_per_batch} is small. "
+              f"Destroyed boost (destroyed_boost={xbd_batch_sampler.destroyed_boost:.1%}) uses "
+              f"probabilistic sampling per sample, so actual destroyed rate may vary per batch.")
+    
     sample_indices = []
     sampler_iter = iter(xbd_batch_sampler)
     for _ in range(min(100, len(xbd_batch_sampler))):
@@ -207,11 +228,20 @@ def create_dataloaders(
         sampled_destroyed = sum(1 for idx in sample_indices if idx in destroyed_set)
         
         total_sampled = len(sample_indices)
-        print(f"  Sampled {total_sampled} indices from first batches:")
+        print(f"\n  Sampled {total_sampled} indices from first batches:")
         print(f"    Empty: {sampled_empty} ({100*sampled_empty/total_sampled:.1f}%)")
         print(f"    Building: {sampled_building} ({100*sampled_building/total_sampled:.1f}%)")
         print(f"    Damage: {sampled_damage} ({100*sampled_damage/total_sampled:.1f}%)")
         print(f"    Destroyed (within damage): {sampled_destroyed} ({100*sampled_destroyed/max(1, sampled_damage):.1f}% of damage)")
+        
+        # Explain destroyed rate
+        if sampled_damage > 0:
+            expected_destroyed_rate = xbd_batch_sampler.destroyed_boost
+            actual_destroyed_rate = sampled_destroyed / sampled_damage
+            print(f"    [INFO] Destroyed rate: {actual_destroyed_rate:.1%} observed vs "
+                  f"{expected_destroyed_rate:.1%} expected (destroyed_boost). "
+                  f"With damage_per_batch={xbd_batch_sampler.damage_per_batch}, "
+                  f"rate depends on probabilistic sampling per sample.")
     print()
     
     # Create DataLoaders
