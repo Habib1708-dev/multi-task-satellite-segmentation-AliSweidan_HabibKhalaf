@@ -35,22 +35,26 @@ This document provides a comprehensive overview of the current implementation st
   - Multiprocessing support for parallel processing
   - Processes train/valid/test splits
   - Generates comprehensive metadata CSV files
-  - **Result**: ~27,550 processed patches in `data/processed/deepglobe/train/`
+  - **Result**: 
+    - Original: ~27,550 processed patches in `data/processed/deepglobe/train/`
+    - v2 Split: ~22,857 processed patches in `data/processed/deepglobe_v2/` (train/valid/test splits)
 
 - **xBD** (`src/data/process_xbd_dataset.py`): Complete
   - Multiprocessing support for parallel processing
   - Processes tier1, tier3, and hold splits
   - Generates metadata with disaster type information
   - **Result**: 
-    - tier1: ~4,095 files (2,736 images, 1,359 masks)
-    - tier3: ~39,385 files (26,267 images, 13,118 masks)
-    - hold: ~2,133 files (1,422 images, 711 masks)
+    - tier1: ~6,588 files (4,392 images, 2,196 masks)
+    - tier3: ~58,259 files (38,851 images, 19,408 masks)
+    - hold: ~3,769 files (2,515 images, 1,254 masks)
 
 #### 1.4 Metadata Generation
 - **Status**: Complete
 - **Files Generated**:
   - `data/metadata/master_registry.csv`: DeepGlobe dataset registry with pixel distributions
+  - `data/metadata/deepglobe_v2_registry.csv`: DeepGlobe v2 dataset registry (train/valid/test splits)
   - `data/metadata/xbd_master_registry.csv`: xBD dataset registry with disaster metadata
+  - `data/metadata/normalization_stats.json`: Normalization statistics for both datasets
 - **Metadata Fields**:
   - File paths (image and mask)
   - Dataset origin (DeepGlobe/xBD)
@@ -160,9 +164,17 @@ This document provides a comprehensive overview of the current implementation st
 #### 5.1 Training Engine (`src/engine/trainer.py`)
 - **Status**: Fully Implemented
 - **Features**:
-  - `train_multi_task()`: Main multi-task training loop
+  - `train_multi_task()`: Main multi-task training loop with curriculum learning support
   - `train_one_epoch()`: Alternating batch optimization (1:1 DeepGlobe:xBD)
-  - `validate()`: Validation loop for both tasks
+  - `train_one_epoch_dg_only()`: DeepGlobe-only training for warm-up stage
+  - `validate()`: Validation loop for both tasks with stage-aware checkpointing
+  - **Curriculum Learning (Two-Stage Training)**:
+    - Stage A (Warm-up): DeepGlobe-only training for N epochs
+    - Stage B: Multi-task alternating DG/xBD training
+    - Configurable warmup epochs and step limits
+    - Optional xBD validation during warm-up
+    - Stage-aware checkpoint saving
+  - **BatchNorm Freezing**: `freeze_batchnorm()` function for small batch size stability
   - `CheckpointManager`: Saves 3 best checkpoints:
     - Best DeepGlobe val mIoU
     - Best xBD val IoU_destroyed
@@ -183,9 +195,20 @@ This document provides a comprehensive overview of the current implementation st
 ### 6. Loss Functions (`src/losses/losses.py`)
 - **Status**: Fully Implemented
 - **Features**:
-  - `DeepGlobeLoss`: CrossEntropyLoss with `ignore_index=6` (Unknown/Void class)
-  - `XBDLoss`: CrossEntropyLoss (no ignore index)
+  - **Advanced Loss Components**:
+    - `SoftDiceLoss`: Multi-class Dice loss for IoU optimization
+    - `FocalLoss`: Focal loss for handling severe class imbalance
+    - `compute_dg_class_weights()`: Computes class weights from percentages (log_inv or inv_norm schemes)
+  - **DeepGlobeLoss**: Combined loss with configurable components
+    - Default: CE + 0.5×Dice (Focal OFF)
+    - Supports class-weighted CrossEntropy for handling class imbalance
+    - Configurable Dice and Focal loss weights
+    - `ignore_index=6` (Unknown/Void class) properly handled
+  - **XBDLoss**: Combined loss optimized for rare classes
+    - Default: CE + 0.5×Dice + 0.5×Focal (Focal ON for rare Destroyed class)
+    - Configurable Dice and Focal loss weights
   - Both losses are `nn.Module` wrappers for easy integration
+  - Device-safe class weights via registered buffers
 
 ### 7. Data Loading
 
@@ -203,10 +226,15 @@ This document provides a comprehensive overview of the current implementation st
 - **Features**:
   - `create_dataloaders()`: Creates train/val DataLoaders for both tasks
   - DeepGlobe train: `shuffle=True`
-  - xBD train: `WeightedRandomSampler` (tier3 only, based on damage ratios)
+  - xBD train: `BucketBatchSampler` (smart bucket-based sampling for class imbalance)
+    - 3-bucket categorization: empty, building, damage
+    - Fixed batch ratios: 10% empty, 60% building, 30% damage (configurable)
+    - Destroyed boost: 50% of damage samples from destroyed tiles (class 4)
+    - Probabilistic sampling per sample for destroyed boost
+    - Handles tier3-only training
   - Val loaders: Sequential (`shuffle=False`)
   - Full reproducibility support: `generator` + `worker_init_fn` for deterministic training
-  - Proper index alignment between xBD dataset and sampler weights
+  - Bucket sampling verification and statistics reporting
 
 #### 7.3 Data Transforms (`src/data/transforms/transforms.py`)
 - **Status**: Fully Implemented
@@ -220,13 +248,28 @@ This document provides a comprehensive overview of the current implementation st
   - Runtime validation for channel counts (3 for DeepGlobe, 6 for xBD)
   - Task-specific normalization using computed statistics
 
-#### 7.4 Sampling Utilities (`src/data/sampling.py`)
+#### 7.4 Sampling Utilities (`src/data/sampling/`)
 - **Status**: Fully Implemented
 - **Features**:
-  - `create_xbd_weights_from_dataframe()`: Computes sample weights from pixel distributions
-  - `parse_pixel_distribution()`: Parses JSON pixel distribution strings
-  - `compute_damage_ratios()`: Calculates damage class ratios for weighting
-  - Robust error handling with fallback to default weight (1.0)
+  - **BucketBatchSampler** (`bucket_sampler.py`): Smart bucket-based batch sampler
+    - Enforces fixed ratios across buckets per batch
+    - Largest remainder method for fair allocation
+    - Supports sampling with replacement
+    - Reproducible via torch.Generator
+    - Validates bucket availability and provides detailed statistics
+  - **Sampling Utilities** (`sampling.py`):
+    - `parse_pixel_distribution()`: Parses JSON pixel distribution strings
+    - `compute_damage_ratios()`: Calculates damage class ratios (damage, severe, building)
+    - `get_xbd_bucket()`: Categorizes tiles into buckets (empty/building/damage) based on pixel distribution
+    - `compute_sample_weight()`: Legacy weight computation (severe=6.0, damage=3.0, background=1.0)
+    - `filter_extreme_background()`: Optional filter for extreme background tiles
+    - `create_xbd_weighted_sampler()`: Legacy WeightedRandomSampler (superseded by BucketBatchSampler)
+  - **Bucket Categorization Logic**:
+    - Empty: No buildings (classes 1-4 all zero)
+    - Building: Has buildings but no damage (class 1 > 0, classes 2-4 == 0)
+    - Damage: Has any damage (classes 2, 3, or 4 > 0)
+    - Destroyed: Subset of damage (class 4 > 0)
+  - Robust error handling with fallback mechanisms
 
 ### 8. Utility Functions
 
@@ -240,7 +283,9 @@ This document provides a comprehensive overview of the current implementation st
   - `get_predicted_classes()`: Converts logits to predicted class indices
   - Numerically stable metric computation
 
-### 9. Example Training Script (`example_training.py`)
+### 9. Training Scripts
+
+#### 9.1 Example Training Script (`example_training.py`)
 - **Status**: Fully Implemented
 - **Features**:
   - Demonstrates DataLoader creation
@@ -248,23 +293,27 @@ This document provides a comprehensive overview of the current implementation st
   - Example multi-task training setup
   - Complete usage examples
 
----
+#### 9.2 Pilot Training Script (`pilot_train.py`)
+- **Status**: Fully Implemented
+- **Features**:
+  - Minimal training run for verification (2-3 epochs, limited steps)
+  - Validates training loop execution
+  - Checks for NaN/Inf losses
+  - Verifies checkpoint saving correctness
+  - Validates BatchNorm freeze functionality
+  - Pre-training validation checks (DataLoader integrity, sample integrity)
+  - Stage-aware checkpoint verification
+  - Curriculum learning testing support
+  - Class weighting integration
+  - **Usage**: `python pilot_train.py`
 
-## Not Yet Implemented
+### 10. Configuration Management
 
-### 1. Main Training Script (`main.py`)
-- **Status**: Not Started
-- **Required**:
-  - Command-line argument parsing
-  - Configuration file loading
-  - Training entry point with full CLI interface
-  - Inference entry point
-- **Note**: File exists but is empty. `example_training.py` provides working examples.
-
-### 2. Configuration Management
-- **Status**: Partially Implemented
-- **Completed**:
-  - Base configuration files created (`configs/base_config.py`)
+#### 10.1 Base Configuration (`configs/base_config.py` & `configs/base_config.yaml`)
+- **Status**: Fully Implemented
+- **Features**:
+  - **YAML Configuration Support**: Complete YAML config file (`base_config.yaml`)
+  - **Python Configuration**: Python dict config (`base_config.py`) for programmatic access
   - **Locked Task Contracts**:
     - xBD input mode: **6-channel concatenate** (pre+post RGB concatenated)
     - DeepGlobe input: **3-channel RGB**
@@ -275,11 +324,47 @@ This document provides a comprehensive overview of the current implementation st
     - Batch sizes per task (default: 16 each)
     - Task mixing strategy (alternate/ratio/sequential)
     - Loss weights (w_lc, w_dmg)
-- **Still Required**:
-  - Training hyperparameters configuration (learning rate, optimizer, scheduler)
-  - Model architecture parameters (encoder depth, decoder configuration)
-  - Data augmentation parameters configuration
-  - YAML configuration file support (currently only Python config exists)
+  - **Curriculum Learning Configuration**:
+    - `use_curriculum`: Enable/disable two-stage training
+    - `warmup_epochs`: Number of warm-up epochs (Stage A)
+    - `warmup_steps_per_epoch`: Optional step limit for warm-up
+    - `validate_xbd_during_warmup`: Run xBD validation during warm-up
+    - `save_combined_during_warmup`: Save combined checkpoint during warm-up
+  - **DeepGlobe Class Weighting Configuration**:
+    - `dg_use_class_weights`: Enable class-weighted CE loss
+    - `dg_class_percentages`: Class distribution percentages
+    - `dg_weight_scheme`: Weight computation scheme ("log_inv" or "inv_norm")
+    - `dg_weight_k`: Parameter for log_inv scheme
+  - **Data Paths**: Configured paths for processed data and metadata
+  - **Dataset Split Configuration**: DeepGlobe v2 splits and xBD tier configuration
+
+---
+
+## Not Yet Implemented
+
+### 1. Main Training Script (`main.py`)
+- **Status**: Not Started
+- **Required**:
+  - Command-line argument parsing
+  - Configuration file loading (YAML/JSON support)
+  - Training entry point with full CLI interface
+  - Inference entry point
+  - Resume from checkpoint support
+- **Note**: File exists but is empty. `pilot_train.py` and `example_training.py` provide working examples.
+
+### 2. Advanced Configuration Features
+- **Status**: Partially Implemented
+- **Completed**:
+  - Base configuration files (Python + YAML)
+  - Task contracts and data paths
+  - Curriculum learning configuration
+  - Class weighting configuration
+- **Still Required** (Optional Enhancements):
+  - Training hyperparameters configuration (learning rate, optimizer, scheduler) - currently hardcoded
+  - Model architecture parameters (encoder depth, decoder configuration) - currently fixed
+  - Data augmentation parameters configuration - currently hardcoded in transforms
+  - Environment variable overrides
+  - Configuration validation and schema checking
 
 ---
 
@@ -287,14 +372,22 @@ This document provides a comprehensive overview of the current implementation st
 
 ### Processed Data Summary
 - **DeepGlobe**:
-  - Train split: ~27,550 patches processed
-  - Images and masks stored in `data/processed/deepglobe/train/`
-  - Metadata available in `data/metadata/master_registry.csv`
+  - Original: ~27,550 patches processed
+    - Images and masks stored in `data/processed/deepglobe/train/`
+    - Metadata available in `data/metadata/master_registry.csv`
+  - v2 Split: ~22,857 patches processed
+    - Train: ~6,722 patches (images + masks)
+    - Valid: ~3,000 patches (images + masks)
+    - Test: ~3,025 patches (images + masks)
+    - Images and masks stored in `data/processed/deepglobe_v2/{split}/{images,masks}/`
+    - Metadata available in `data/metadata/deepglobe_v2_registry.csv`
 
 - **xBD**:
-  - Tier1: 2,736 image patches, 1,359 mask patches
-  - Tier3: 26,267 image patches, 13,118 mask patches
-  - Hold: 1,422 image patches, 711 mask patches
+  - Tier1: ~6,588 files (4,392 image patches, 2,196 mask patches)
+  - Tier3: ~58,259 files (38,851 image patches, 19,408 mask patches)
+  - Hold: ~3,769 files (2,515 image patches, 1,254 mask patches)
+  - Images stored as `.npz` (6-channel) and `.png` (post-disaster visualization)
+  - Masks stored as `.png` (single-channel)
   - Metadata available in `data/metadata/xbd_master_registry.csv`
 
 ### Raw Data
@@ -315,44 +408,39 @@ This document provides a comprehensive overview of the current implementation st
 ### Phase 1: Production Readiness
 1. **Implement Main Training Script** (`main.py`)
    - Command-line argument parsing (argparse or click)
-   - Configuration file loading (YAML/JSON support)
+   - YAML configuration file loading (base_config.yaml exists)
    - Training entry point with full CLI interface
    - Inference entry point
    - Resume from checkpoint support
-   - **Status**: `example_training.py` provides working examples, but needs production CLI
+   - **Status**: `pilot_train.py` and `example_training.py` provide working examples, but needs production CLI
 
-2. **Enhance Configuration Management** (`configs/`)
-   - YAML configuration file support (currently only Python config)
-   - Training hyperparameters configuration (learning rate, optimizer, scheduler)
-   - Model architecture parameters (encoder depth, decoder configuration)
-   - Data augmentation parameters configuration
+2. **Enhance Configuration Management** (`configs/`) (Optional)
+   - Training hyperparameters configuration (learning rate, optimizer, scheduler) - currently hardcoded
+   - Model architecture parameters (encoder depth, decoder configuration) - currently fixed
+   - Data augmentation parameters configuration - currently hardcoded in transforms
    - Environment variable overrides
+   - Configuration validation and schema checking
 
 ### Phase 2: Advanced Features
-3. **Additional Loss Functions** (Optional)
-   - Dice loss for segmentation (currently using CrossEntropyLoss)
-   - Focal loss for class imbalance
-   - Combined loss: $L = w_1 L_{ce} + w_2 L_{dice} + w_3 L_{focal}$
-
-4. **Advanced Training Features** (Optional)
+3. **Advanced Training Features** (Optional)
    - Gradient accumulation for larger effective batch sizes
    - Learning rate scheduling (CosineAnnealingLR, ReduceLROnPlateau)
    - Mixed precision training (FP16)
    - Distributed training support (DDP)
 
-5. **Enhanced Evaluation** (Optional)
+4. **Enhanced Evaluation** (Optional)
    - Per-class Dice scores
    - Pixel accuracy metrics
    - Confusion matrix visualization
    - Inference visualization utilities
 
 ### Phase 3: Optimization and Deployment
-6. **Model Optimization** (Optional)
+5. **Model Optimization** (Optional)
    - Model quantization (INT8)
    - Model pruning
    - ONNX export for inference
 
-7. **Deployment Utilities** (Optional)
+6. **Deployment Utilities** (Optional)
    - Inference API (Flask/FastAPI)
    - Model serving utilities
    - Batch inference scripts
@@ -378,6 +466,8 @@ This document provides a comprehensive overview of the current implementation st
 
 ### Known Considerations
 - **Class Imbalance**: xBD dataset has severe class imbalance (Destroyed buildings < 5% of pixels)
+  - **Mitigation**: BucketBatchSampler enforces balanced batch composition (10% empty, 60% building, 30% damage)
+  - **Destroyed Boost**: 50% of damage samples come from destroyed tiles to ensure rare class representation
 - **Coordinate Alignment**: xBD pre/post images need alignment verification (AROSICS library recommended)
 - **Memory Efficiency**: All images stored as uint8, normalized to float32 at runtime
 - **Disk Space**: 600GB limit constraint - processed data optimized for storage
@@ -386,31 +476,58 @@ This document provides a comprehensive overview of the current implementation st
 
 ## Project Completion Estimate
 
-- **Data Preprocessing**: 100%
-- **Data Analysis**: 100%
-- **Testing Infrastructure**: 100%
+- **Data Preprocessing**: 100% ✅
+- **Data Analysis**: 100% ✅
+- **Testing Infrastructure**: 100% ✅
 - **Model Architecture**: 100% ✅
-- **Training Infrastructure**: 100% ✅
-- **Loss Functions**: 100% ✅
+- **Training Infrastructure**: 100% ✅ (including curriculum learning)
+- **Loss Functions**: 100% ✅ (Dice, Focal, Class Weighting implemented)
 - **Data Loading**: 100% ✅
 - **Metrics & Utilities**: 100% ✅
-- **Configuration Management**: 50% (Base config complete, YAML support and hyperparameter configs pending)
-- **Main Execution Script**: 20% (`example_training.py` exists, `main.py` CLI pending)
+- **Configuration Management**: 90% ✅ (YAML support complete, hyperparameter configs optional)
+- **Training Scripts**: 80% (`pilot_train.py` complete, `main.py` CLI pending)
 
-**Overall Project Completion**: ~85-90%
+**Overall Project Completion**: ~95%
 
 **Core Functionality**: ✅ Complete
 - All core components (model, training, data loading, metrics) are fully implemented and tested
-- End-to-end training pipeline is functional via `example_training.py`
+- End-to-end training pipeline is functional via `pilot_train.py` and `example_training.py`
 - Model supports dynamic input sizes and both tasks (DeepGlobe and xBD)
+- Advanced loss functions (Dice, Focal) implemented
+- Curriculum learning (two-stage training) implemented
+- Class weighting for DeepGlobe implemented
+- Smart sampling for xBD (BucketBatchSampler) implemented with bucket-based class imbalance handling
+- BatchNorm freezing for small batch sizes implemented
+- YAML configuration support implemented
 
 **Production Readiness**: ⏳ In Progress
 - Main CLI script (`main.py`) needs implementation
-- Configuration management could be enhanced with YAML support
-- Advanced features (Dice loss, focal loss, mixed precision) are optional enhancements
+- Configuration management is complete (YAML + Python configs)
+- All advanced loss functions are implemented (Dice, Focal)
+- Curriculum learning is implemented
+- Optional enhancements: Learning rate scheduling, mixed precision, distributed training
 
 ---
 
-*Last Updated: December 2024*
+*Last Updated: January 2025*
 *Next Review: After main.py CLI implementation*
 
+---
+
+## Recent Updates (January 2025)
+
+### Major Additions
+1. **Advanced Loss Functions**: Implemented Dice Loss and Focal Loss for both tasks
+2. **Class Weighting**: DeepGlobe class weights computed from dataset statistics
+3. **Curriculum Learning**: Two-stage training (warm-up + multi-task) fully implemented
+4. **YAML Configuration**: Complete YAML config support (`base_config.yaml`)
+5. **Pilot Training Script**: `pilot_train.py` for quick training verification
+6. **DeepGlobe v2 Dataset**: New train/valid/test split with ~22,857 patches
+7. **BatchNorm Freezing**: Stability improvement for small batch sizes
+8. **Enhanced Checkpointing**: Stage-aware checkpoint saving for curriculum learning
+9. **Smart Sampling for xBD**: BucketBatchSampler with 3-bucket categorization (empty/building/damage), fixed batch ratios (10%/60%/30%), and destroyed boost (50% of damage samples from destroyed tiles)
+
+### Training Status
+- **Pilot Run Completed**: Successfully trained 3 epochs (2 warmup + 1 multi-task)
+- **Checkpoints Generated**: All 3 checkpoint types saved (best_dg_miou, best_xbd_destroyed, best_combined)
+- **Training Verified**: Loss computation, metrics, and checkpoint saving validated
