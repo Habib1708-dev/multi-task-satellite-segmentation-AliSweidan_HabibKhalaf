@@ -139,3 +139,81 @@ warmup_epochs: 2                 # Number of warm-up epochs (Stage A)
 warmup_steps_per_epoch: null     # Optional override for DG-only epoch length (null = full epoch)
 validate_xbd_during_warmup: false # Run xBD validation during warm-up (default: false)
 save_combined_during_warmup: false # Save combined checkpoint during warm-up (default: false)
+
+# ============================================================================
+# OPTIMIZER CONFIGURATION
+# ============================================================================
+
+optimizer:
+  type: "adamw"            # Options: "adamw", "adam", "sgd"
+  lr: 3.0e-4              # Learning rate
+  weight_decay: 1.0e-4    # Weight decay
+  adamw_betas: [0.9, 0.999]  # Adam/AdamW beta parameters
+  adamw_eps: 1.0e-8       # Adam/AdamW epsilon
+  sgd_momentum: 0.9       # SGD momentum (only used if type="sgd")
+  sgd_nesterov: true      # SGD Nesterov momentum (only used if type="sgd")
+
+# ============================================================================
+# LEARNING RATE SCHEDULER CONFIGURATION
+# ============================================================================
+
+lr_scheduler:
+  enabled: true           # Enable learning rate scheduling
+  type: "cosine"          # Options: "cosine", "plateau", "step", "exponential", null
+
+  # Cosine Annealing parameters (type="cosine")
+  cosine_T_max: 100       # Maximum number of epochs for cosine annealing
+  cosine_eta_min: 1.0e-6  # Minimum learning rate
+
+  # Warmup parameters (applies to all scheduler types)
+  warmup_epochs: 5        # Number of warmup epochs (linear warmup from warmup_start_lr to lr)
+  warmup_start_lr: 1.0e-6 # Starting learning rate for warmup
+
+  # ReduceLROnPlateau parameters (type="plateau")
+  plateau_patience: 5     # Number of epochs with no improvement before reducing LR
+  plateau_factor: 0.5     # Factor by which to reduce LR (new_lr = lr * factor)
+  plateau_metric: "combined_score"  # Metric to monitor: "combined_score", "dg_miou", "xbd_destroyed"
+
+  # StepLR parameters (type="step")
+  step_size: 10           # Period of learning rate decay
+  step_gamma: 0.1         # Multiplicative factor of learning rate decay
+
+  # ExponentialLR parameters (type="exponential")
+  exp_gamma: 0.95         # Multiplicative factor of learning rate decay per epoch
+
+# ============================================================================
+# GRADIENT MANAGEMENT
+# ============================================================================
+
+training:
+  max_grad_norm: 1.0      # Maximum gradient norm for clipping (null to disable)
+  gradient_accumulation_steps: 1  # Number of steps to accumulate gradients (1 = disabled)
+
+# ============================================================================
+# MIXED PRECISION TRAINING
+# ============================================================================
+
+amp:
+  enabled: true           # Enable Automatic Mixed Precision (FP16) training
+  # Critical for <8GB VRAM: reduces memory usage by ~50% and speeds up training by 20-30%
+
+# ============================================================================
+# EARLY STOPPING CONFIGURATION
+# ============================================================================
+
+early_stopping:
+  enabled: true           # Enable early stopping
+  patience: 15            # Number of epochs with no improvement before stopping
+  metric: "combined_score"  # Metric to monitor: "combined_score", "dg_miou", "xbd_destroyed"
+  min_delta: 0.0001       # Minimum change in monitored metric to qualify as improvement
+
+# ============================================================================
+# LOGGING CONFIGURATION
+# ============================================================================
+
+logging:
+  use_tensorboard: true   # Enable TensorBoard logging
+  use_wandb: false        # Enable Weights & Biases logging (requires wandb account)
+  log_dir: "runs/"        # Directory for logs (relative to project root)
+  log_images_every_n_epochs: 5  # Log sample predictions every N epochs (0 to disable)
+  log_gradients: false    # Log gradient histograms (can slow down training)

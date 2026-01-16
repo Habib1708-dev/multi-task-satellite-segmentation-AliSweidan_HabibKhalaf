@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Any
 import os
 from pathlib import Path
 from tqdm import tqdm
@@ -59,10 +59,12 @@ def train_one_epoch_dg_only(
     optimizer: torch.optim.Optimizer,
     dg_loss_fn: nn.Module,
     device: torch.device,
-    max_steps: Optional[int] = None
+    max_steps: Optional[int] = None,
+    max_grad_norm: Optional[float] = None,
+    scaler: Optional[Any] = None
 ) -> Dict[str, float]:
     """Train for one epoch with DeepGlobe-only batches (warm-up stage).
-    
+
     Args:
         model: Multi-task segmentation model
         dg_train: DeepGlobe training DataLoader
@@ -70,7 +72,9 @@ def train_one_epoch_dg_only(
         dg_loss_fn: DeepGlobe loss function
         device: Device to train on
         max_steps: Maximum number of training steps. If None, uses len(dg_train)
-    
+        max_grad_norm: Maximum gradient norm for clipping (None to disable)
+        scaler: GradScaler for AMP (None to disable)
+
     Returns:
         Dictionary with training losses
     """
@@ -96,22 +100,39 @@ def train_one_epoch_dg_only(
         
         images = images.to(device)
         masks = masks.to(device)
-        
-        # Forward
-        logits = model.forward('deepglobe', images)
-        loss = dg_loss_fn(logits, masks)
-        
+
+        optimizer.zero_grad()
+
+        # Forward with optional AMP
+        if scaler is not None:
+            with torch.cuda.amp.autocast():
+                logits = model.forward('deepglobe', images)
+                loss = dg_loss_fn(logits, masks)
+        else:
+            logits = model.forward('deepglobe', images)
+            loss = dg_loss_fn(logits, masks)
+
         # Check for NaN/Inf (hard error for pilot safety)
         if not torch.isfinite(loss):
             raise RuntimeError(
                 f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}. "
                 "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
             )
-        
-        # Backward
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+
+        # Backward with optional AMP scaling
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            # Unscale gradients before clipping
+            if max_grad_norm is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            if max_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            optimizer.step()
         
         dg_losses.append(loss.item())
         # Update progress bar with current loss
@@ -134,10 +155,12 @@ def train_one_epoch(
     dg_loss_fn: nn.Module,
     xbd_loss_fn: nn.Module,
     device: torch.device,
-    max_steps: Optional[int] = None
+    max_steps: Optional[int] = None,
+    max_grad_norm: Optional[float] = None,
+    scaler: Optional[Any] = None
 ) -> Dict[str, float]:
     """Train for one epoch with alternating batches.
-    
+
     Args:
         model: Multi-task segmentation model
         dg_train: DeepGlobe training DataLoader
@@ -148,7 +171,9 @@ def train_one_epoch(
         device: Device to train on
         max_steps: Maximum number of training steps. If None, uses default:
                    2 * min(len(dg_train), len(xbd_train)) for 1:1 alternating
-    
+        max_grad_norm: Maximum gradient norm for clipping (None to disable)
+        scaler: GradScaler for AMP (None to disable)
+
     Returns:
         Dictionary with training losses
     """
@@ -179,22 +204,38 @@ def train_one_epoch(
             
             images = images.to(device)
             masks = masks.to(device)
-            
-            # Forward
-            logits = model.forward('deepglobe', images)
-            loss = dg_loss_fn(logits, masks)
-            
+
+            optimizer.zero_grad()
+
+            # Forward with optional AMP
+            if scaler is not None:
+                with torch.cuda.amp.autocast():
+                    logits = model.forward('deepglobe', images)
+                    loss = dg_loss_fn(logits, masks)
+            else:
+                logits = model.forward('deepglobe', images)
+                loss = dg_loss_fn(logits, masks)
+
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
                 raise RuntimeError(
                     f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}. "
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
                 )
-            
-            # Backward
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+
+            # Backward with optional AMP scaling
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                if max_grad_norm is not None:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                if max_grad_norm is not None:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                optimizer.step()
             
             dg_losses.append(loss.item())
             # Update progress bar with current loss
@@ -211,22 +252,38 @@ def train_one_epoch(
             
             images = images.to(device)
             masks = masks.to(device)
-            
-            # Forward
-            logits = model.forward('xbd', images)
-            loss = xbd_loss_fn(logits, masks)
-            
+
+            optimizer.zero_grad()
+
+            # Forward with optional AMP
+            if scaler is not None:
+                with torch.cuda.amp.autocast():
+                    logits = model.forward('xbd', images)
+                    loss = xbd_loss_fn(logits, masks)
+            else:
+                logits = model.forward('xbd', images)
+                loss = xbd_loss_fn(logits, masks)
+
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
                 raise RuntimeError(
                     f"Non-finite xBD loss detected at step {step}: {loss.item()}. "
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
                 )
-            
-            # Backward
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+
+            # Backward with optional AMP scaling
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                if max_grad_norm is not None:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                if max_grad_norm is not None:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+                optimizer.step()
             
             xbd_losses.append(loss.item())
             # Update progress bar with current loss
@@ -419,10 +476,16 @@ def train_multi_task(
     warmup_steps_per_epoch: Optional[int] = None,
     validate_xbd_during_warmup: bool = False,
     save_combined_during_warmup: bool = False,
-    dg_class_weights: Optional[torch.Tensor] = None
+    dg_class_weights: Optional[torch.Tensor] = None,
+    # New parameters for enhanced training
+    max_grad_norm: Optional[float] = None,
+    use_amp: bool = False,
+    scheduler: Optional[Any] = None,
+    early_stopping: Optional[Any] = None,
+    logger: Optional[Any] = None
 ) -> Dict[str, float]:
     """Main training loop for multi-task segmentation with optional curriculum training.
-    
+
     Args:
         model: Multi-task segmentation model
         dg_train: DeepGlobe training DataLoader
@@ -442,7 +505,12 @@ def train_multi_task(
         validate_xbd_during_warmup: Run xBD validation during warm-up
         save_combined_during_warmup: Save combined checkpoint during warm-up
         dg_class_weights: Pre-computed class weights tensor for DeepGlobe CE loss
-    
+        max_grad_norm: Maximum gradient norm for clipping (None to disable)
+        use_amp: Enable Automatic Mixed Precision training
+        scheduler: Learning rate scheduler instance (optional)
+        early_stopping: Early stopping instance (optional)
+        logger: Training logger instance (optional)
+
     Returns:
         Dictionary with final best scores
     """
@@ -479,10 +547,20 @@ def train_multi_task(
     
     # Initialize optimizer
     optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    
+
+    # Initialize GradScaler for AMP
+    scaler = None
+    if use_amp:
+        scaler = torch.cuda.amp.GradScaler()
+        print(f"Mixed Precision (AMP): Enabled")
+
+    # Print gradient clipping status
+    if max_grad_norm is not None:
+        print(f"Gradient Clipping: Enabled (max_norm={max_grad_norm})")
+
     # Initialize checkpoint manager
     checkpoint_manager = CheckpointManager(checkpoint_dir)
-    
+
     # Training loop
     global_step = 0
     # Initialize to -1.0 to match CheckpointManager (ensures 0.0 metrics trigger first save)
@@ -510,12 +588,17 @@ def train_multi_task(
                 warmup_max_steps = max_steps_per_epoch
             train_metrics = train_one_epoch_dg_only(
                 model, dg_train, optimizer,
-                dg_loss_fn, device, warmup_max_steps
+                dg_loss_fn, device, warmup_max_steps,
+                max_grad_norm, scaler
             )
             global_step += train_metrics.get('steps', 0)
-            
+
             print(f"  Train - DG Loss: {train_metrics['dg_train_loss']:.4f}")
-            
+
+            # Log training loss
+            if logger is not None:
+                logger.log_scalar("train/deepglobe/loss", train_metrics['dg_train_loss'], epoch)
+
             # Validate (DG-only or full if validate_xbd_during_warmup=True)
             if validate_xbd_during_warmup:
                 val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True)
@@ -551,13 +634,19 @@ def train_multi_task(
             # Stage B: Multi-task alternating training
             train_metrics = train_one_epoch(
                 model, dg_train, xbd_train, optimizer,
-                dg_loss_fn, xbd_loss_fn, device, max_steps_per_epoch
+                dg_loss_fn, xbd_loss_fn, device, max_steps_per_epoch,
+                max_grad_norm, scaler
             )
             global_step += train_metrics.get('steps', 0)
-            
+
             print(f"  Train - DG Loss: {train_metrics['dg_train_loss']:.4f}, "
                   f"xBD Loss: {train_metrics['xbd_train_loss']:.4f}")
-            
+
+            # Log training losses
+            if logger is not None:
+                logger.log_scalar("train/deepglobe/loss", train_metrics['dg_train_loss'], epoch)
+                logger.log_scalar("train/xbd/loss", train_metrics['xbd_train_loss'], epoch)
+
             # Validate (full multi-task)
             val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True)
             
@@ -568,7 +657,20 @@ def train_multi_task(
             # Compute combined score
             combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
             print(f"  Combined score: {combined_score:.4f}")
-            
+
+            # Learning rate scheduler step
+            if scheduler is not None:
+                # For ReduceLROnPlateau, step with metric
+                if hasattr(scheduler, 'patience'):  # ReduceLROnPlateau check
+                    scheduler.step(combined_score)
+                else:
+                    scheduler.step()
+                # Log current LR
+                current_lr = optimizer.param_groups[0]['lr']
+                print(f"  Learning rate: {current_lr:.2e}")
+                if logger is not None:
+                    logger.log_learning_rate(current_lr, epoch)
+
             # Update best scores BEFORE saving checkpoints (so checkpoint contains correct best_scores)
             if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
                 best_scores['dg_mIoU'] = val_metrics['dg_mIoU']
@@ -576,7 +678,16 @@ def train_multi_task(
                 best_scores['xbd_iou_destroyed'] = val_metrics['xbd_iou_destroyed']
             if combined_score > best_scores['combined']:
                 best_scores['combined'] = combined_score
-            
+
+            # Log metrics if logger provided
+            if logger is not None:
+                logger.log_val_metrics(val_metrics, epoch, task="deepglobe")
+                logger.log_val_metrics({
+                    'iou_destroyed': val_metrics['xbd_iou_destroyed'],
+                    'iou_macro': val_metrics['xbd_iou_macro']
+                }, epoch, task="xbd")
+                logger.log_scalar("val/combined_score", combined_score, epoch)
+
             # Save checkpoints (with updated best_scores)
             checkpoint_manager.save_checkpoints(
                 model, optimizer, epoch, global_step, val_metrics, best_scores,
@@ -584,7 +695,17 @@ def train_multi_task(
                 validate_xbd_during_warmup=False,
                 save_combined_during_warmup=False
             )
-    
+
+            # Early stopping check
+            if early_stopping is not None:
+                if early_stopping(combined_score, epoch):
+                    print(f"\nEarly stopping triggered at epoch {epoch}")
+                    break
+
+    # Close logger if provided
+    if logger is not None:
+        logger.close()
+
     return best_scores
 
 
