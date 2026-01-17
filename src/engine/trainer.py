@@ -11,7 +11,7 @@ from pathlib import Path
 from tqdm import tqdm
 
 from ..models.model import MultiTaskSegmentationModel
-from ..losses.losses import DeepGlobeLoss, XBDLoss
+from ..losses.losses import DeepGlobeLoss, XBDLoss, UncertaintyWeightedMTL, create_loss_function
 from ..utils.metrics import MetricAccumulator
 
 
@@ -91,12 +91,22 @@ def train_one_epoch_dg_only(
     # Progress bar for training steps
     pbar = tqdm(range(max_steps), desc="Training (DG-only)", unit="step", ncols=100)
     
+    # Check if OHEM is enabled
+    dg_ohem = getattr(dg_train, 'ohem_sampler', None)
+    
     for step in pbar:
         try:
-            images, masks = next(dg_iter)
+            batch_data = next(dg_iter)
         except StopIteration:
             dg_iter = iter(dg_train)
-            images, masks = next(dg_iter)
+            batch_data = next(dg_iter)
+        
+        # Handle both (images, masks) and (images, masks, indices) formats
+        if len(batch_data) == 3:
+            images, masks, indices = batch_data
+        else:
+            images, masks = batch_data
+            indices = None
         
         images = images.to(device)
         masks = masks.to(device)
@@ -134,10 +144,15 @@ def train_one_epoch_dg_only(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
             optimizer.step()
         
-        dg_losses.append(loss.item())
-        # Update progress bar with current loss
-        avg_dg_loss = sum(dg_losses) / len(dg_losses)
-        pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}'})
+            dg_losses.append(loss.item())
+            
+            # Update OHEM sampler with loss feedback
+            if dg_ohem is not None and indices is not None:
+                dg_ohem.update_losses(indices, [loss.item()])
+            
+            # Update progress bar with current loss
+            avg_dg_loss = sum(dg_losses) / len(dg_losses)
+            pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}'})
     
     pbar.close()
     return {
@@ -157,7 +172,8 @@ def train_one_epoch(
     device: torch.device,
     max_steps: Optional[int] = None,
     max_grad_norm: Optional[float] = None,
-    scaler: Optional[Any] = None
+    scaler: Optional[Any] = None,
+    uncertainty_mtl: Optional[Any] = None
 ) -> Dict[str, float]:
     """Train for one epoch with alternating batches.
 
@@ -173,23 +189,29 @@ def train_one_epoch(
                    2 * min(len(dg_train), len(xbd_train)) for 1:1 alternating
         max_grad_norm: Maximum gradient norm for clipping (None to disable)
         scaler: GradScaler for AMP (None to disable)
+        uncertainty_mtl: Uncertainty-weighted MTL module (None to disable)
 
     Returns:
         Dictionary with training losses
     """
     model.train()
     bn_count = freeze_batchnorm(model)  # Freeze BN for small batch sizes
-    
+
     # Set default epoch length if not provided (1:1 alternating)
     if max_steps is None:
         max_steps = 2 * min(len(dg_train), len(xbd_train))
-    
+
     dg_iter = iter(dg_train)
     xbd_iter = iter(xbd_train)
-    
+
     dg_losses = []
     xbd_losses = []
+    mtl_weights_info = {}  # Track uncertainty MTL weights
     
+    # Check if OHEM is enabled
+    dg_ohem = getattr(dg_train, 'ohem_sampler', None)
+    xbd_ohem = getattr(xbd_train, 'ohem_sampler', None)
+
     # Progress bar for training steps
     pbar = tqdm(range(max_steps), desc="Training", unit="step", ncols=100)
     
@@ -197,10 +219,17 @@ def train_one_epoch(
         if step % 2 == 0:
             # Even step: DeepGlobe
             try:
-                images, masks = next(dg_iter)
+                batch_data = next(dg_iter)
             except StopIteration:
                 dg_iter = iter(dg_train)
-                images, masks = next(dg_iter)
+                batch_data = next(dg_iter)
+            
+            # Handle both (images, masks) and (images, masks, indices) formats
+            if len(batch_data) == 3:
+                images, masks, indices = batch_data
+            else:
+                images, masks = batch_data
+                indices = None
             
             images = images.to(device)
             masks = masks.to(device)
@@ -211,10 +240,26 @@ def train_one_epoch(
             if scaler is not None:
                 with torch.amp.autocast('cuda'):
                     logits = model.forward('deepglobe', images)
-                    loss = dg_loss_fn(logits, masks)
+                    dg_loss = dg_loss_fn(logits, masks)
+                    
+                    # Apply uncertainty weighting if enabled
+                    if uncertainty_mtl is not None:
+                        # Precision = 1 / sigma^2 = exp(-log_var)
+                        precision = torch.exp(-uncertainty_mtl.log_vars[0])
+                        # Weighted loss: precision * loss + 0.5 * log_var (regularization term)
+                        loss = precision * dg_loss + 0.5 * uncertainty_mtl.log_vars[0]
+                    else:
+                        loss = dg_loss
             else:
                 logits = model.forward('deepglobe', images)
-                loss = dg_loss_fn(logits, masks)
+                dg_loss = dg_loss_fn(logits, masks)
+                
+                # Apply uncertainty weighting if enabled
+                if uncertainty_mtl is not None:
+                    precision = torch.exp(-uncertainty_mtl.log_vars[0])
+                    loss = precision * dg_loss + 0.5 * uncertainty_mtl.log_vars[0]
+                else:
+                    loss = dg_loss
 
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
@@ -238,6 +283,11 @@ def train_one_epoch(
                 optimizer.step()
             
             dg_losses.append(loss.item())
+            
+            # Update OHEM sampler with loss feedback
+            if dg_ohem is not None and indices is not None:
+                dg_ohem.update_losses(indices, [loss.item()])
+            
             # Update progress bar with current loss
             avg_dg_loss = sum(dg_losses) / len(dg_losses)
             pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': '---'})
@@ -245,10 +295,17 @@ def train_one_epoch(
         else:
             # Odd step: xBD
             try:
-                images, masks = next(xbd_iter)
+                batch_data = next(xbd_iter)
             except StopIteration:
                 xbd_iter = iter(xbd_train)
-                images, masks = next(xbd_iter)
+                batch_data = next(xbd_iter)
+            
+            # Handle both (images, masks) and (images, masks, indices) formats
+            if len(batch_data) == 3:
+                images, masks, indices = batch_data
+            else:
+                images, masks = batch_data
+                indices = None
             
             images = images.to(device)
             masks = masks.to(device)
@@ -259,10 +316,26 @@ def train_one_epoch(
             if scaler is not None:
                 with torch.amp.autocast('cuda'):
                     logits = model.forward('xbd', images)
-                    loss = xbd_loss_fn(logits, masks)
+                    xbd_loss = xbd_loss_fn(logits, masks)
+                    
+                    # Apply uncertainty weighting if enabled
+                    if uncertainty_mtl is not None:
+                        # Precision = 1 / sigma^2 = exp(-log_var)
+                        precision = torch.exp(-uncertainty_mtl.log_vars[1])
+                        # Weighted loss: precision * loss + 0.5 * log_var (regularization term)
+                        loss = precision * xbd_loss + 0.5 * uncertainty_mtl.log_vars[1]
+                    else:
+                        loss = xbd_loss
             else:
                 logits = model.forward('xbd', images)
-                loss = xbd_loss_fn(logits, masks)
+                xbd_loss = xbd_loss_fn(logits, masks)
+                
+                # Apply uncertainty weighting if enabled
+                if uncertainty_mtl is not None:
+                    precision = torch.exp(-uncertainty_mtl.log_vars[1])
+                    loss = precision * xbd_loss + 0.5 * uncertainty_mtl.log_vars[1]
+                else:
+                    loss = xbd_loss
 
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
@@ -286,18 +359,34 @@ def train_one_epoch(
                 optimizer.step()
             
             xbd_losses.append(loss.item())
+            
+            # Update OHEM sampler with loss feedback
+            if xbd_ohem is not None and indices is not None:
+                xbd_ohem.update_losses(indices, [loss.item()])
+            
             # Update progress bar with current loss
             avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
             avg_dg_loss = sum(dg_losses) / len(dg_losses) if dg_losses else 0.0
             pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': f'{avg_xbd_loss:.4f}'})
     
     pbar.close()
-    return {
+
+    # Get final MTL weights if using uncertainty weighting
+    if uncertainty_mtl is not None:
+        weights = uncertainty_mtl.get_task_weights()
+        mtl_weights_info = {
+            'task_dg_weight': weights[0],
+            'task_xbd_weight': weights[1],
+        }
+
+    result = {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
         'xbd_train_loss': sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0,
         'steps': max_steps,
         'bn_frozen_count': bn_count
     }
+    result.update(mtl_weights_info)
+    return result
 
 
 def validate(
@@ -305,17 +394,19 @@ def validate(
     dg_val: DataLoader,
     xbd_val: DataLoader,
     device: torch.device,
-    run_xbd: bool = True
+    run_xbd: bool = True,
+    max_val_steps: Optional[int] = None
 ) -> Dict[str, float]:
     """Run validation for both tasks (or DG-only if run_xbd=False).
-    
+
     Args:
         model: Multi-task segmentation model
         dg_val: DeepGlobe validation DataLoader
         xbd_val: xBD validation DataLoader
         device: Device to validate on
         run_xbd: Whether to run xBD validation (default: True)
-    
+        max_val_steps: Maximum number of validation batches per dataset (None = full validation)
+
     Returns:
         Dictionary with validation metrics
     """
@@ -328,10 +419,15 @@ def validate(
         f"Dataset length: {len(dg_val.dataset)}, Batch size: {dg_val.batch_size}"
     )
     
+    # Determine actual validation batches (limited by max_val_steps)
+    actual_dg_batches = min(len(dg_val), max_val_steps) if max_val_steps is not None else len(dg_val)
+    
     if run_xbd:
-        print(f"\n[Validation] DeepGlobe val batches: {len(dg_val)}, Dataset samples: {len(dg_val.dataset)}")
+        actual_xbd_batches = min(len(xbd_val), max_val_steps) if max_val_steps is not None else len(xbd_val)
+        print(f"\n[Validation] DeepGlobe val batches: {actual_dg_batches}/{len(dg_val)} (limited), Dataset samples: {len(dg_val.dataset)}")
+        print(f"[Validation] xBD val batches: {actual_xbd_batches}/{len(xbd_val)} (limited), Dataset samples: {len(xbd_val.dataset)}")
     else:
-        print(f"\n[Validation (DG-only)] DeepGlobe val batches: {len(dg_val)}, Dataset samples: {len(dg_val.dataset)}")
+        print(f"\n[Validation (DG-only)] DeepGlobe val batches: {actual_dg_batches}/{len(dg_val)} (limited), Dataset samples: {len(dg_val.dataset)}")
     
     # Initialize metric accumulators
     dg_metrics = MetricAccumulator('deepglobe', num_classes=7, ignore_index=6)
@@ -340,13 +436,28 @@ def validate(
     
     with torch.no_grad():
         # DeepGlobe validation
-        dg_pbar = tqdm(dg_val, desc="Validating DG", unit="batch", leave=False, ncols=80)
+        # Limit progress bar to actual batches if max_val_steps is set
+        dg_iter = iter(dg_val)
+        dg_pbar = tqdm(range(actual_dg_batches), desc="Validating DG", unit="batch", leave=False, ncols=80)
         batch_count = 0
-        for batch_idx, (images, masks) in enumerate(dg_pbar):
+        for batch_idx in dg_pbar:
             batch_count += 1
+            
+            # Get next batch
+            try:
+                batch_data = next(dg_iter)
+            except StopIteration:
+                break
+            
+            # Handle both (images, masks) and (images, masks, indices) formats
+            if len(batch_data) == 3:
+                images, masks, _ = batch_data  # Ignore indices in validation
+            else:
+                images, masks = batch_data
+            
             images = images.to(device)
             masks = masks.to(device)
-            
+
             logits = model.forward('deepglobe', images)
             
             # CRITICAL: Check if batch has any valid pixels after filtering ignore_index
@@ -422,11 +533,29 @@ def validate(
         
         # xBD validation (only if run_xbd=True)
         if run_xbd:
-            xbd_pbar = tqdm(xbd_val, desc="Validating xBD", unit="batch", leave=False, ncols=80)
-            for images, masks in xbd_pbar:
+            # Limit progress bar to actual batches if max_val_steps is set
+            xbd_iter = iter(xbd_val)
+            xbd_pbar = tqdm(range(actual_xbd_batches), desc="Validating xBD", unit="batch", leave=False, ncols=80)
+            xbd_batch_count = 0
+            for _ in xbd_pbar:
+                xbd_batch_count += 1
+                
+                # Get next batch
+                try:
+                    batch_data = next(xbd_iter)
+                except StopIteration:
+                    break
+                
+                # Handle both (images, masks) and (images, masks, indices) formats
+                if len(batch_data) == 3:
+                    images, masks, indices = batch_data
+                else:
+                    images, masks = batch_data
+                    indices = None
+                
                 images = images.to(device)
                 masks = masks.to(device)
-                
+
                 logits = model.forward('xbd', images)
                 xbd_metrics.update(logits, masks)
             xbd_pbar.close()
@@ -482,7 +611,15 @@ def train_multi_task(
     use_amp: bool = False,
     scheduler: Optional[Any] = None,
     early_stopping: Optional[Any] = None,
-    logger: Optional[Any] = None
+    logger: Optional[Any] = None,
+    max_val_steps: Optional[int] = None,
+    # Config for advanced loss functions
+    config: Optional[Dict[str, Any]] = None,
+    # Pre-created loss functions (if provided, overrides config-based creation)
+    dg_loss_fn: Optional[nn.Module] = None,
+    xbd_loss_fn: Optional[nn.Module] = None,
+    # Uncertainty-weighted MTL
+    uncertainty_mtl: Optional[UncertaintyWeightedMTL] = None,
 ) -> Dict[str, float]:
     """Main training loop for multi-task segmentation with optional curriculum training.
 
@@ -510,43 +647,76 @@ def train_multi_task(
         scheduler: Learning rate scheduler instance (optional)
         early_stopping: Early stopping instance (optional)
         logger: Training logger instance (optional)
+        max_val_steps: Maximum validation steps per dataset (None = full validation)
+        config: Configuration dictionary for loss function creation
+        dg_loss_fn: Pre-created DeepGlobe loss function (overrides config)
+        xbd_loss_fn: Pre-created xBD loss function (overrides config)
+        uncertainty_mtl: Uncertainty-weighted MTL module for learnable task balancing
 
     Returns:
         Dictionary with final best scores
     """
     # Set seed for reproducibility
     set_seed(seed)
-    
+
     # Move model to device
     model = model.to(device)
-    
-    # Initialize loss functions with explicit defaults
-    # DeepGlobe: CE + 0.5*Dice (Focal OFF by default), with optional class weights
-    dg_loss_fn = DeepGlobeLoss(
-        use_dice=True,
-        dice_weight=0.5,
-        use_focal=False,
-        focal_weight=0.0,
-        dg_use_class_weights=(dg_class_weights is not None),
-        dg_class_weights=dg_class_weights
-    )
-    
-    # Print class weights if used
-    if dg_class_weights is not None:
-        print(f"\nDG CE class weights: {dg_class_weights.tolist()}")
-    
-    # xBD: CE + 0.5*Dice + 0.5*Focal (Focal ON for rare Destroyed class)
-    xbd_loss_fn = XBDLoss(
-        use_dice=True,
-        dice_weight=0.5,
-        use_focal=True,
-        focal_weight=0.5,
-        focal_gamma=2.0,
-        focal_alpha=None
-    )
+
+    # Initialize loss functions
+    # Priority: pre-created loss_fn > config-based creation > defaults
+    if dg_loss_fn is None:
+        if config is not None:
+            # Create from config using factory
+            dg_loss_fn = create_loss_function("deepglobe", config, device)
+            print(f"DeepGlobe loss: {config.get('loss_type_lc', 'ce_dice')}")
+        else:
+            # Default: CE + 0.5*Dice (Focal OFF by default), with optional class weights
+            dg_loss_fn = DeepGlobeLoss(
+                use_dice=True,
+                dice_weight=0.5,
+                use_focal=False,
+                focal_weight=0.0,
+                dg_use_class_weights=(dg_class_weights is not None),
+                dg_class_weights=dg_class_weights
+            )
+            # Print class weights if used
+            if dg_class_weights is not None:
+                print(f"\nDG CE class weights: {dg_class_weights.tolist()}")
+    else:
+        print("Using pre-created DeepGlobe loss function")
+
+    if xbd_loss_fn is None:
+        if config is not None:
+            # Create from config using factory
+            xbd_loss_fn = create_loss_function("xbd", config, device)
+            print(f"xBD loss: {config.get('loss_type_dmg', 'ce_dice_focal')}")
+        else:
+            # Default: CE + 0.5*Dice + 0.5*Focal (Focal ON for rare Destroyed class)
+            xbd_loss_fn = XBDLoss(
+                use_dice=True,
+                dice_weight=0.5,
+                use_focal=True,
+                focal_weight=0.5,
+                focal_gamma=2.0,
+                focal_alpha=None
+            )
+    else:
+        print("Using pre-created xBD loss function")
+
+    # Setup uncertainty-weighted MTL if provided
+    if uncertainty_mtl is not None:
+        uncertainty_mtl = uncertainty_mtl.to(device)
+        print(f"Uncertainty-weighted MTL: Enabled (learnable task weights)")
     
     # Initialize optimizer
-    optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    # Include uncertainty_mtl parameters if using learnable task weights
+    if uncertainty_mtl is not None:
+        # Combine model and uncertainty_mtl parameters
+        all_params = list(model.parameters()) + list(uncertainty_mtl.parameters())
+        optimizer = AdamW(all_params, lr=lr, weight_decay=weight_decay)
+        print(f"Optimizer includes {len(list(uncertainty_mtl.parameters()))} uncertainty MTL parameters")
+    else:
+        optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     # Initialize GradScaler for AMP (PyTorch 2.9+ API)
     scaler = None
@@ -601,12 +771,12 @@ def train_multi_task(
 
             # Validate (DG-only or full if validate_xbd_during_warmup=True)
             if validate_xbd_during_warmup:
-                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True)
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, max_val_steps=max_val_steps)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
                       f"xBD IoU_destroyed: {val_metrics.get('xbd_iou_destroyed', -1.0):.4f}, "
                       f"xBD macro IoU: {val_metrics.get('xbd_iou_macro', -1.0):.4f}")
             else:
-                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False)
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False, max_val_steps=max_val_steps)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}")
             
             # Update best scores
@@ -635,12 +805,21 @@ def train_multi_task(
             train_metrics = train_one_epoch(
                 model, dg_train, xbd_train, optimizer,
                 dg_loss_fn, xbd_loss_fn, device, max_steps_per_epoch,
-                max_grad_norm, scaler
+                max_grad_norm, scaler, uncertainty_mtl
             )
             global_step += train_metrics.get('steps', 0)
 
             print(f"  Train - DG Loss: {train_metrics['dg_train_loss']:.4f}, "
                   f"xBD Loss: {train_metrics['xbd_train_loss']:.4f}")
+
+            # Log uncertainty MTL weights if using
+            if uncertainty_mtl is not None:
+                dg_w = train_metrics.get('task_dg_weight', 1.0)
+                xbd_w = train_metrics.get('task_xbd_weight', 1.0)
+                print(f"  MTL weights - DG: {dg_w:.4f}, xBD: {xbd_w:.4f}")
+                if logger is not None:
+                    logger.log_scalar("train/mtl/dg_weight", dg_w, epoch)
+                    logger.log_scalar("train/mtl/xbd_weight", xbd_w, epoch)
 
             # Log training losses
             if logger is not None:
@@ -648,7 +827,7 @@ def train_multi_task(
                 logger.log_scalar("train/xbd/loss", train_metrics['xbd_train_loss'], epoch)
 
             # Validate (full multi-task)
-            val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True)
+            val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, max_val_steps=max_val_steps)
             
             print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
                   f"xBD IoU_destroyed: {val_metrics['xbd_iou_destroyed']:.4f}, "

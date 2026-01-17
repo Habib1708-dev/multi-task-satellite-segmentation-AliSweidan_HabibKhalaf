@@ -73,7 +73,8 @@ class DeepGlobeDataset(Dataset):
         elif isinstance(mask, np.ndarray):
             mask = torch.from_numpy(mask).long()
         
-        return image, mask
+        # Return index for OHEM loss tracking
+        return image, mask, idx
 
 
 class XBDDataset(Dataset):
@@ -162,5 +163,6 @@ class XBDDataset(Dataset):
         elif isinstance(mask, np.ndarray):
             mask = torch.from_numpy(mask).long()
         
-        return image, mask
+        # Return index for OHEM loss tracking
+        return image, mask, idx
 

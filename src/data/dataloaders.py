@@ -7,12 +7,13 @@ import torch
 import pandas as pd
 from torch.utils.data import DataLoader
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict
 
 from .dataset import DeepGlobeDataset, XBDDataset
 from .indexing.splits import get_deepglobe_split, get_xbd_split
 from .sampling.sampling import parse_pixel_distribution, get_xbd_bucket
 from .sampling.bucket_sampler import BucketBatchSampler
+from .sampling.ohem_sampler import OHEMBatchSampler
 
 
 def worker_init_fn(worker_id: int, seed: int):
@@ -28,12 +29,28 @@ def worker_init_fn(worker_id: int, seed: int):
     torch.manual_seed(worker_seed)
 
 
+def collate_with_indices(batch):
+    """Custom collate function that handles (image, mask, idx) tuples.
+    
+    Args:
+        batch: List of (image, mask, idx) tuples
+    
+    Returns:
+        Tuple of (images, masks, indices)
+    """
+    images = torch.stack([b[0] for b in batch])
+    masks = torch.stack([b[1] for b in batch])
+    indices = [b[2] for b in batch]
+    return images, masks, indices
+
+
 def create_dataloaders(
     batch_size: int = 8,
     num_workers: int = 4,
     deepglobe_metadata_path: Optional[Path] = None,
     xbd_metadata_path: Optional[Path] = None,
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    ohem_config: Optional[Dict] = None
 ) -> Tuple[DataLoader, DataLoader, DataLoader, DataLoader]:
     """Create DataLoaders for multi-task training.
     
@@ -46,9 +63,15 @@ def create_dataloaders(
             Note: Even with seed set, multi-worker + Albumentations transforms may still have
             slight variations due to OpenCV internals and GPU operations.
             Expect approximate reproducibility, not bit-identical runs.
+        ohem_config: Optional OHEM configuration dict with keys:
+            - enabled: bool - Enable OHEM sampling
+            - temperature: float - Hardness preference
+            - warmup_batches: int - Uniform sampling before OHEM
+            - eps: float - Small constant for probabilities
     
     Returns:
         Tuple of (dg_train, dg_val, xbd_train, xbd_val) DataLoaders
+        Note: If OHEM is enabled, train loaders will have .ohem_sampler attribute
     """
     # Set seed for reproducibility
     if seed is not None:
@@ -244,16 +267,67 @@ def create_dataloaders(
                   f"rate depends on probabilistic sampling per sample.")
     print()
     
+    # Check if OHEM is enabled
+    use_ohem = ohem_config and ohem_config.get("enabled", False)
+    
     # Create DataLoaders
-    dg_train = DataLoader(
-        dg_train_dataset,
-        batch_size=batch_size,
-        shuffle=True,  # DeepGlobe train: shuffle=True
-        num_workers=num_workers,
-        pin_memory=True if torch.cuda.is_available() else False,
-        generator=generator,  # For deterministic shuffling
-        worker_init_fn=worker_init
-    )
+    if use_ohem:
+        # OHEM-enabled dataloaders
+        print("\n[OHEM Setup]")
+        print(f"  OHEM enabled for both DeepGlobe and xBD training datasets")
+        
+        # Calculate steps per epoch for OHEM samplers
+        dg_steps = max(1, len(dg_train_dataset) // batch_size)
+        xbd_steps = max(1, len(xbd_train_dataset) // batch_size)
+        
+        # Create OHEM samplers
+        dg_ohem_sampler = OHEMBatchSampler(
+            dataset_size=len(dg_train_dataset),
+            batch_size=batch_size,
+            steps_per_epoch=dg_steps,
+            temperature=ohem_config.get("temperature", 1.0),
+            warmup_batches=ohem_config.get("warmup_batches", 100),
+            eps=ohem_config.get("eps", 0.1),
+            seed=seed
+        )
+        
+        xbd_ohem_sampler = OHEMBatchSampler(
+            dataset_size=len(xbd_train_dataset),
+            batch_size=batch_size,
+            steps_per_epoch=xbd_steps,
+            temperature=ohem_config.get("temperature", 1.0),
+            warmup_batches=ohem_config.get("warmup_batches", 100),
+            eps=ohem_config.get("eps", 0.1),
+            seed=seed
+        )
+        
+        print(f"  DeepGlobe OHEM: {dg_steps} steps/epoch, warmup={ohem_config.get('warmup_batches', 100)} batches")
+        print(f"  xBD OHEM: {xbd_steps} steps/epoch, warmup={ohem_config.get('warmup_batches', 100)} batches")
+        
+        # Create dataloaders with OHEM batch samplers
+        dg_train = DataLoader(
+            dg_train_dataset,
+            batch_sampler=dg_ohem_sampler,
+            num_workers=num_workers,
+            pin_memory=True if torch.cuda.is_available() else False,
+            collate_fn=collate_with_indices,  # Custom collate to handle indices
+            worker_init_fn=worker_init
+        )
+        
+        # Store samplers for loss feedback
+        dg_train.ohem_sampler = dg_ohem_sampler
+    else:
+        # Standard dataloader
+        dg_train = DataLoader(
+            dg_train_dataset,
+            batch_size=batch_size,
+            shuffle=True,  # DeepGlobe train: shuffle=True
+            num_workers=num_workers,
+            pin_memory=True if torch.cuda.is_available() else False,
+            generator=generator,  # For deterministic shuffling
+            collate_fn=collate_with_indices,  # Custom collate to handle indices
+            worker_init_fn=worker_init
+        )
     
     dg_val = DataLoader(
         dg_val_dataset,
@@ -261,16 +335,34 @@ def create_dataloaders(
         shuffle=False,  # Val loaders: sequential
         num_workers=num_workers,
         pin_memory=True if torch.cuda.is_available() else False,
+        collate_fn=collate_with_indices,  # Custom collate to handle indices
         worker_init_fn=worker_init
     )
     
-    xbd_train = DataLoader(
-        xbd_train_dataset,
-        batch_sampler=xbd_batch_sampler,  # xBD train: BucketBatchSampler
-        num_workers=num_workers,
-        pin_memory=True if torch.cuda.is_available() else False,
-        worker_init_fn=worker_init
-    )
+    if use_ohem:
+        # xBD train with OHEM (note: OHEM overrides bucket sampling)
+        xbd_train = DataLoader(
+            xbd_train_dataset,
+            batch_sampler=xbd_ohem_sampler,  # xBD train: OHEM sampler
+            num_workers=num_workers,
+            pin_memory=True if torch.cuda.is_available() else False,
+            collate_fn=collate_with_indices,  # Custom collate to handle indices
+            worker_init_fn=worker_init
+        )
+        
+        # Store sampler for loss feedback
+        xbd_train.ohem_sampler = xbd_ohem_sampler
+        print(f"  [INFO] OHEM overrides bucket sampling for xBD train")
+    else:
+        # xBD train with bucket sampling (original behavior)
+        xbd_train = DataLoader(
+            xbd_train_dataset,
+            batch_sampler=xbd_batch_sampler,  # xBD train: BucketBatchSampler
+            num_workers=num_workers,
+            pin_memory=True if torch.cuda.is_available() else False,
+            collate_fn=collate_with_indices,  # Custom collate to handle indices
+            worker_init_fn=worker_init
+        )
     
     xbd_val = DataLoader(
         xbd_val_dataset,
@@ -278,6 +370,7 @@ def create_dataloaders(
         shuffle=False,  # Val loaders: sequential
         num_workers=num_workers,
         pin_memory=True if torch.cuda.is_available() else False,
+        collate_fn=collate_with_indices,  # Custom collate to handle indices
         worker_init_fn=worker_init
     )
     

@@ -71,6 +71,9 @@ w_dmg: 1.0   # Weight for damage loss
 loss_type_lc: "ce_dice"      # DeepGlobe loss type
 loss_type_dmg: "ce_dice_focal"  # xBD loss type (Focal helps with rare Destroyed class)
 
+# Advanced Losses Flag (convenience flag to enable advanced losses for both datasets)
+use_advanced_losses: false  # Set true to use UnifiedFocal + TopKDice + Lovász for both tasks
+
 # Focal Loss Parameters
 focal_alpha: 0.25
 focal_gamma: 2.0

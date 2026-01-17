@@ -62,32 +62,77 @@ BASE_CONFIG = {
     # ============================================================================
     # LOSS CONFIGURATION
     # ============================================================================
-    
+
     # Multi-Task Loss Weights
     # Combined loss: L_total = w_lc * L_lc + w_dmg * L_dmg
     "w_lc": 1.0,    # Weight for land cover loss
     "w_dmg": 1.0,   # Weight for damage loss
+
+    # Loss Function Types
+    # Options: "ce_dice" (default), "ce_dice_focal", "advanced"
+    # - "ce_dice": CE + Dice loss (basic, stable)
+    # - "ce_dice_focal": CE + Dice + Focal loss (good for imbalanced data)
+    # - "advanced": Uses UnifiedFocal + TopKDice + Lovász (experimental)
+    "loss_type_lc": "ce_dice",      # DeepGlobe loss type
+    "loss_type_dmg": "ce_dice_focal",  # xBD loss type (Focal helps with rare Destroyed class)
     
-    # Loss Function Types (to be implemented)
-    "loss_type_lc": "dice_focal",   # Combined Dice + Focal loss for land cover
-    "loss_type_dmg": "dice_focal",  # Combined Dice + Focal loss for damage
-    
+    # Advanced Losses Flag (convenience flag to enable advanced losses for both datasets)
+    "use_advanced_losses": False,  # Set True to use UnifiedFocal + TopKDice + Lovász for both tasks
+
     # Focal Loss Parameters
     "focal_alpha": 0.25,
     "focal_gamma": 2.0,
-    
+
     # Dice Loss Parameters
     "dice_smooth": 1.0,
+    "dice_weight": 0.5,             # Weight for Dice loss component
+
+    # ============================================================================
+    # ADVANCED LOSS CONFIGURATION (Phase 2 Enhancements)
+    # ============================================================================
+
+    # Advanced Losses (used when loss_type_* = "advanced")
+    "advanced_losses": {
+        # UnifiedFocalLoss parameters
+        "use_unified_focal": True,
+        "unified_focal_alpha": 0.25,
+        "unified_focal_gamma": 2.0,
+        "unified_focal_delta": 0.6,     # Asymmetry parameter (>0.5 = precision focus)
+        "unified_focal_weight": 0.5,    # Weight in combined loss
+
+        # TopKDiceLoss parameters
+        "use_topk_dice": True,
+        "topk_k": 0.3,                  # Top 30% hardest pixels
+        "topk_dice_weight": 0.5,        # Weight in combined loss
+
+        # LovászSoftmaxLoss parameters
+        "use_lovasz": True,
+        "lovasz_classes": "present",    # "all" or "present"
+        "lovasz_weight": 0.3,           # Weight in combined loss
+    },
+
+    # ============================================================================
+    # UNCERTAINTY-WEIGHTED MULTI-TASK LEARNING
+    # ============================================================================
+
+    # When enabled, task weights are learned automatically using
+    # homoscedastic uncertainty (Kendall & Gal, 2017)
+    "uncertainty_mtl": {
+        "enabled": False,               # Enable uncertainty-weighted MTL
+        "num_tasks": 2,                 # Number of tasks (DeepGlobe + xBD)
+        "init_log_var": 0.0,           # Initial log variance (0.0 = equal weights)
+    },
     
     # ============================================================================
     # MODEL CONFIGURATION (Placeholder - to be expanded)
     # ============================================================================
     
-    # Encoder Backbone
-    "encoder_backbone": "resnet50",  # Options: "resnet50", "resnet101"
+    # Encoder Configuration
+    "encoder_type": "efficientnet_b4",  # Options: "resnet50", "efficientnet_b4" (NEW DEFAULT per implementation plan)
     
     # Decoder Configuration
-    "decoder_type": "unet",  # Options: "unet", "fpn", "deeplabv3"
+    "decoder_type": "fpn",  # Options: "unet", "fpn", "deeplabv3" (UPDATED to fpn per implementation plan)
+    "fpn_channels": 256,  # FPN decoder channels (only used if decoder_type="fpn")
     
     # ============================================================================
     # DATA PATHS (Placeholder - to be expanded)
@@ -145,6 +190,26 @@ BASE_CONFIG = {
     "warmup_steps_per_epoch": None,     # Optional override for DG-only epoch length (None = full epoch)
     "validate_xbd_during_warmup": False, # Run xBD validation during warm-up (default: False)
     "save_combined_during_warmup": False, # Save combined checkpoint during warm-up (default: False)
+
+    # ============================================================================
+    # OHEM (Online Hard Example Mining) CONFIGURATION
+    # ============================================================================
+
+    "ohem": {
+        "enabled": False,              # Enable OHEM batch sampling
+        "temperature": 1.0,            # Hardness preference (higher = more focus on hard examples)
+        "warmup_batches": 100,         # Uniform sampling before OHEM kicks in
+        "eps": 0.1,                    # Small constant to avoid zero probability
+    },
+
+    # ============================================================================
+    # TRAINING EPOCHS CONFIGURATION
+    # ============================================================================
+
+    # Total training epochs
+    # Recommended: 100+ epochs for full training with cosine scheduler
+    # The cosine scheduler T_max should match num_epochs for full decay
+    "num_epochs": 100,                 # Total training epochs (increased from 5 for full training)
 
     # ============================================================================
     # OPTIMIZER CONFIGURATION
