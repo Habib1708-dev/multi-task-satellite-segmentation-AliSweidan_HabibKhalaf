@@ -63,9 +63,13 @@ batches_per_task: 10
 w_lc: 1.0    # Weight for land cover loss
 w_dmg: 1.0   # Weight for damage loss
 
-# Loss Function Types (to be implemented)
-loss_type_lc: "dice_focal"   # Combined Dice + Focal loss for land cover
-loss_type_dmg: "dice_focal"  # Combined Dice + Focal loss for damage
+# Loss Function Types
+# Options: "ce_dice" (default), "ce_dice_focal", "advanced"
+# - "ce_dice": CE + Dice loss (basic, stable)
+# - "ce_dice_focal": CE + Dice + Focal loss (good for imbalanced data)
+# - "advanced": Uses UnifiedFocal + TopKDice + Lovász (experimental)
+loss_type_lc: "ce_dice"      # DeepGlobe loss type
+loss_type_dmg: "ce_dice_focal"  # xBD loss type (Focal helps with rare Destroyed class)
 
 # Focal Loss Parameters
 focal_alpha: 0.25
@@ -73,16 +77,72 @@ focal_gamma: 2.0
 
 # Dice Loss Parameters
 dice_smooth: 1.0
+dice_weight: 0.5             # Weight for Dice loss component
 
 # ============================================================================
-# MODEL CONFIGURATION (Placeholder - to be expanded)
+# ADVANCED LOSS CONFIGURATION (Phase 2 Enhancements)
+# ============================================================================
+
+# Advanced Losses (used when loss_type_* = "advanced")
+advanced_losses:
+  # UnifiedFocalLoss parameters
+  use_unified_focal: true
+  unified_focal_alpha: 0.25
+  unified_focal_gamma: 2.0
+  unified_focal_delta: 0.6     # Asymmetry parameter (>0.5 = precision focus)
+  unified_focal_weight: 0.5    # Weight in combined loss
+
+  # TopKDiceLoss parameters
+  use_topk_dice: true
+  topk_k: 0.3                  # Top 30% hardest pixels
+  topk_dice_weight: 0.5        # Weight in combined loss
+
+  # LovászSoftmaxLoss parameters
+  use_lovasz: true
+  lovasz_classes: "present"    # "all" or "present"
+  lovasz_weight: 0.3           # Weight in combined loss
+
+# ============================================================================
+# UNCERTAINTY-WEIGHTED MULTI-TASK LEARNING
+# ============================================================================
+
+# When enabled, task weights are learned automatically using
+# homoscedastic uncertainty (Kendall & Gal, 2017)
+uncertainty_mtl:
+  enabled: false               # Enable uncertainty-weighted MTL
+  num_tasks: 2                 # Number of tasks (DeepGlobe + xBD)
+  init_log_var: 0.0           # Initial log variance (0.0 = equal weights)
+
+# ============================================================================
+# GPU AUTO-CONFIGURATION
+# ============================================================================
+
+gpu:
+  auto_detect: true             # Enable automatic GPU detection and configuration
+  # Memory-based batch size configuration (if auto_detect is true):
+  # - 20+ GB VRAM: batch_size=24 (RTX 3090, A100, RTX 4090)
+  # - 10+ GB VRAM: batch_size=16 (RTX 3080, RTX 4070)
+  # - 6+ GB VRAM: batch_size=8 (RTX 3060, RTX 4060)
+  # - <6 GB VRAM: batch_size=4 (fallback)
+  # AMP is automatically enabled for CUDA devices
+
+# ============================================================================
+# MODEL CONFIGURATION
 # ============================================================================
 
 # Encoder Backbone
-encoder_backbone: "resnet50"  # Options: "resnet50", "resnet101"
+encoder_type: "efficientnet_b4"  # Options: "resnet50", "efficientnet_b4" (NEW DEFAULT per implementation plan)
+                                 # efficientnet_b4: Better accuracy/params ratio (requires timm)
 
 # Decoder Configuration
-decoder_type: "unet"  # Options: "unet", "fpn", "deeplabv3"
+decoder_type: "fpn"  # Options: "unet", "fpn", "deeplabv3" (UPDATED to fpn per implementation plan)
+                     # fpn: Multi-scale feature fusion with lateral connections
+
+# FPN-specific Configuration (only used if decoder_type="fpn")
+fpn_channels: 256              # Number of channels in FPN levels
+
+# Encoder Pretrained Weights
+encoder_pretrained: true       # Load ImageNet pretrained weights
 
 # ============================================================================
 # DATA PATHS (Placeholder - to be expanded)
@@ -146,8 +206,8 @@ save_combined_during_warmup: false # Save combined checkpoint during warm-up (de
 
 optimizer:
   type: "adamw"            # Options: "adamw", "adam", "sgd"
-  lr: 3.0e-4              # Learning rate
-  weight_decay: 1.0e-4    # Weight decay
+  lr: 3e-4                # Learning rate
+  weight_decay: 1e-4      # Weight decay
   adamw_betas: [0.9, 0.999]  # Adam/AdamW beta parameters
   adamw_eps: 1.0e-8       # Adam/AdamW epsilon
   sgd_momentum: 0.9       # SGD momentum (only used if type="sgd")
@@ -217,3 +277,37 @@ logging:
   log_dir: "runs/"        # Directory for logs (relative to project root)
   log_images_every_n_epochs: 5  # Log sample predictions every N epochs (0 to disable)
   log_gradients: false    # Log gradient histograms (can slow down training)
+
+# ============================================================================
+# TEST-TIME AUGMENTATION (TTA) CONFIGURATION
+# ============================================================================
+
+tta:
+  enabled: false              # Enable test-time augmentation during validation/inference
+  augmentations:              # List of augmentations to apply
+    - "identity"              # Original image (always include)
+    - "hflip"                 # Horizontal flip
+    - "vflip"                 # Vertical flip
+    # - "rot90"               # 90-degree rotation (optional, increases inference time)
+    # - "rot180"              # 180-degree rotation (optional)
+    # - "rot270"              # 270-degree rotation (optional)
+  merge_mode: "mean"          # How to merge predictions: "mean" or "max"
+
+# ============================================================================
+# OHEM (Online Hard Example Mining) CONFIGURATION
+# ============================================================================
+
+ohem:
+  enabled: false              # Enable OHEM batch sampling
+  temperature: 1.0            # Hardness preference (higher = more focus on hard examples)
+  warmup_batches: 100         # Uniform sampling before OHEM kicks in
+  eps: 0.1                    # Small constant to avoid zero probability
+
+# ============================================================================
+# TRAINING EPOCHS CONFIGURATION
+# ============================================================================
+
+# Total training epochs
+# Recommended: 100+ epochs for full training with cosine scheduler
+# The cosine scheduler T_max should match num_epochs for full decay
+num_epochs: 100                 # Total training epochs (increased from 5 for full training)
