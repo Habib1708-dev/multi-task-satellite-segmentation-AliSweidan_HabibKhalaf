@@ -103,9 +103,9 @@ def train_one_epoch_dg_only(
 
         optimizer.zero_grad()
 
-        # Forward with optional AMP
+        # Forward with optional AMP (PyTorch 2.9+ API)
         if scaler is not None:
-            with torch.cuda.amp.autocast():
+            with torch.amp.autocast('cuda'):
                 logits = model.forward('deepglobe', images)
                 loss = dg_loss_fn(logits, masks)
         else:
@@ -207,9 +207,9 @@ def train_one_epoch(
 
             optimizer.zero_grad()
 
-            # Forward with optional AMP
+            # Forward with optional AMP (PyTorch 2.9+ API)
             if scaler is not None:
-                with torch.cuda.amp.autocast():
+                with torch.amp.autocast('cuda'):
                     logits = model.forward('deepglobe', images)
                     loss = dg_loss_fn(logits, masks)
             else:
@@ -255,9 +255,9 @@ def train_one_epoch(
 
             optimizer.zero_grad()
 
-            # Forward with optional AMP
+            # Forward with optional AMP (PyTorch 2.9+ API)
             if scaler is not None:
-                with torch.cuda.amp.autocast():
+                with torch.amp.autocast('cuda'):
                     logits = model.forward('xbd', images)
                     loss = xbd_loss_fn(logits, masks)
             else:
@@ -548,10 +548,10 @@ def train_multi_task(
     # Initialize optimizer
     optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
-    # Initialize GradScaler for AMP
+    # Initialize GradScaler for AMP (PyTorch 2.9+ API)
     scaler = None
     if use_amp:
-        scaler = torch.cuda.amp.GradScaler()
+        scaler = torch.amp.GradScaler('cuda')
         print(f"Mixed Precision (AMP): Enabled")
 
     # Print gradient clipping status

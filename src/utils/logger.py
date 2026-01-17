@@ -144,6 +144,12 @@ class TrainingLogger:
         """
         prefix = f"val/{task}" if task else "val"
         for key, value in metrics.items():
+            # Skip non-scalar metrics (lists, arrays, tensors with multiple values)
+            if isinstance(value, (list, tuple)):
+                continue
+            if hasattr(value, '__len__') and not isinstance(value, str):
+                # Skip numpy arrays, torch tensors with multiple values
+                continue
             self.log_scalar(f"{prefix}/{key}", value, epoch)
 
     def close(self):

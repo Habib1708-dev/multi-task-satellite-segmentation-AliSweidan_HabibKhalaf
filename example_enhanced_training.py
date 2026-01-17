@@ -36,34 +36,20 @@ def main():
     # config["logging"]["use_tensorboard"] = True
 
     # Create model
-    num_classes_lc = config["num_classes_lc"]
-    num_classes_dmg = config["num_classes_dmg"]
-    xbd_in_channels = config["xbd_in_channels"]
-    deepglobe_in_channels = config["deepglobe_in_channels"]
-
     model = MultiTaskSegmentationModel(
-        num_classes_lc=num_classes_lc,
-        num_classes_dmg=num_classes_dmg,
-        xbd_in_channels=xbd_in_channels,
-        deepglobe_in_channels=deepglobe_in_channels
+        encoder_pretrained=True,
+        decoder_num_groups=32
     )
 
     # Create dataloaders
     print("\nCreating dataloaders...")
-    dataloaders = create_dataloaders(
-        deepglobe_registry_path=config["deepglobe_metadata"],
-        xbd_registry_path=config["xbd_metadata"],
-        normalization_stats_path=config["normalization_stats_path"],
-        batch_size_dg=config["batch_size_lc"],
-        batch_size_xbd=config["batch_size_dmg"],
+    dg_train, dg_val, xbd_train, xbd_val = create_dataloaders(
+        batch_size=config["batch_size_lc"],  # Use same batch size for all loaders
         num_workers=0,  # Set to 0 for Windows, >0 for Linux/Mac
+        deepglobe_metadata_path=config["deepglobe_metadata"],
+        xbd_metadata_path=config["xbd_metadata"],
         seed=42
     )
-
-    dg_train = dataloaders["deepglobe_train"]
-    dg_val = dataloaders["deepglobe_val"]
-    xbd_train = dataloaders["xbd_train"]
-    xbd_val = dataloaders["xbd_val"]
 
     print(f"DeepGlobe train: {len(dg_train)} batches")
     print(f"DeepGlobe val: {len(dg_val)} batches")
