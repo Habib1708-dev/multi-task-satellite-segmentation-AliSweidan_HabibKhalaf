@@ -13,13 +13,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 import warnings
 
-# Optional seaborn import - fallback to matplotlib if not available
+# Seaborn import (required for plotting)
 try:
     import seaborn as sns
-    SEABORN_AVAILABLE = True
 except ImportError:
-    SEABORN_AVAILABLE = False
-    warnings.warn("Seaborn not available. Using matplotlib-only plotting. Install with: pip install seaborn")
+    raise ImportError("Seaborn is required for plotting. Install with: pip install seaborn")
 
 try:
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
@@ -30,26 +28,10 @@ except ImportError:
 
 
 def set_plot_style():
-    """Set consistent plot style for all visualizations using seaborn if available."""
-    if SEABORN_AVAILABLE:
-        # Use seaborn's modern style
-        sns.set_style("whitegrid", {'grid.linestyle': '--', 'grid.alpha': 0.3})
-        sns.set_palette("husl")
-    else:
-        # Fallback to matplotlib style (compatible with all matplotlib versions)
-        try:
-            # Try newer matplotlib style names first
-            plt.style.use('seaborn-v0_8-whitegrid')
-        except OSError:
-            try:
-                # Fallback to older seaborn style
-                plt.style.use('seaborn-whitegrid')
-            except OSError:
-                # Final fallback: use default matplotlib style with manual grid
-                plt.style.use('default')
-                plt.rcParams['axes.grid'] = True
-                plt.rcParams['grid.linestyle'] = '--'
-                plt.rcParams['grid.alpha'] = 0.3
+    """Set consistent plot style for all visualizations using seaborn."""
+    # Use seaborn's modern style
+    sns.set_style("whitegrid", {'grid.linestyle': '--', 'grid.alpha': 0.3})
+    sns.set_palette("husl")
     
     plt.rcParams['figure.figsize'] = (12, 8)
     plt.rcParams['font.size'] = 11
@@ -129,19 +111,13 @@ def plot_loss_curves(
     
     if dg_train_loss:
         steps, values = zip(*dg_train_loss)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=axes[0], label='Train Loss', 
-                        linewidth=2.5, alpha=0.85, marker='o', markersize=4)
-        else:
-            axes[0].plot(steps, values, label='Train Loss', linewidth=2.5, alpha=0.85, marker='o', markersize=4)
+        sns.lineplot(x=steps, y=values, ax=axes[0], label='Train Loss', 
+                    linewidth=2.5, alpha=0.85, marker='o', markersize=4)
     
     if dg_val_loss:
         steps, values = zip(*dg_val_loss)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=axes[0], label='Val Loss', 
-                        linewidth=2.5, alpha=0.85, linestyle='--', marker='s', markersize=4)
-        else:
-            axes[0].plot(steps, values, label='Val Loss', linewidth=2.5, alpha=0.85, linestyle='--', marker='s', markersize=4)
+        sns.lineplot(x=steps, y=values, ax=axes[0], label='Val Loss', 
+                    linewidth=2.5, alpha=0.85, linestyle='--', marker='s', markersize=4)
     
     axes[0].set_xlabel('Epoch', fontweight='bold')
     axes[0].set_ylabel('Loss', fontweight='bold')
@@ -154,20 +130,14 @@ def plot_loss_curves(
     
     if xbd_train_loss:
         steps, values = zip(*xbd_train_loss)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=axes[1], label='Train Loss', 
-                        linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='o', markersize=4)
-        else:
-            axes[1].plot(steps, values, label='Train Loss', linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='o', markersize=4)
+        sns.lineplot(x=steps, y=values, ax=axes[1], label='Train Loss', 
+                    linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='o', markersize=4)
     
     if xbd_val_loss:
         steps, values = zip(*xbd_val_loss)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=axes[1], label='Val Loss', 
-                        linewidth=2.5, alpha=0.85, linestyle='--', color='#d62728', 
-                        marker='s', markersize=4)
-        else:
-            axes[1].plot(steps, values, label='Val Loss', linewidth=2.5, alpha=0.85, linestyle='--', color='#d62728', marker='s', markersize=4)
+        sns.lineplot(x=steps, y=values, ax=axes[1], label='Val Loss', 
+                    linewidth=2.5, alpha=0.85, linestyle='--', color='#d62728', 
+                    marker='s', markersize=4)
     
     axes[1].set_xlabel('Epoch', fontweight='bold')
     axes[1].set_ylabel('Loss', fontweight='bold')
@@ -201,11 +171,8 @@ def plot_metrics_curves(
     
     if dg_miou:
         steps, values = zip(*dg_miou)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=axes[0], label='mIoU', 
-                        linewidth=2.5, alpha=0.85, color='#2ca02c', marker='o', markersize=5)
-        else:
-            axes[0].plot(steps, values, label='mIoU', linewidth=2.5, alpha=0.85, color='#2ca02c', marker='o', markersize=5)
+        sns.lineplot(x=steps, y=values, ax=axes[0], label='mIoU', 
+                    linewidth=2.5, alpha=0.85, color='#2ca02c', marker='o', markersize=5)
         best_val = max(values)
         axes[0].axhline(y=best_val, color='#2ca02c', linestyle=':', alpha=0.6, linewidth=2,
                        label=f'Best: {best_val:.4f}')
@@ -222,22 +189,16 @@ def plot_metrics_curves(
     
     if xbd_destroyed:
         steps, values = zip(*xbd_destroyed)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Destroyed', 
-                        linewidth=2.5, alpha=0.85, color='#d62728', marker='o', markersize=5)
-        else:
-            axes[1].plot(steps, values, label='IoU Destroyed', linewidth=2.5, alpha=0.85, color='#d62728', marker='o', markersize=5)
+        sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Destroyed', 
+                    linewidth=2.5, alpha=0.85, color='#d62728', marker='o', markersize=5)
         best_val = max(values)
         axes[1].axhline(y=best_val, color='#d62728', linestyle=':', alpha=0.6, linewidth=2,
                        label=f'Best: {best_val:.4f}')
     
     if xbd_macro:
         steps, values = zip(*xbd_macro)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Macro', 
-                        linewidth=2.5, alpha=0.85, color='#1f77b4', marker='s', markersize=5)
-        else:
-            axes[1].plot(steps, values, label='IoU Macro', linewidth=2.5, alpha=0.85, color='#1f77b4', marker='s', markersize=5)
+        sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Macro', 
+                    linewidth=2.5, alpha=0.85, color='#1f77b4', marker='s', markersize=5)
         best_val = max(values)
         axes[1].axhline(y=best_val, color='#1f77b4', linestyle=':', alpha=0.6, linewidth=2,
                        label=f'Best: {best_val:.4f}')
@@ -274,11 +235,8 @@ def plot_learning_rate_schedule(
     
     if lr_data:
         steps, values = zip(*lr_data)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=ax, linewidth=2.5, alpha=0.85, 
-                        color='#9467bd', marker='o', markersize=4)
-        else:
-            ax.plot(steps, values, linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=4)
+        sns.lineplot(x=steps, y=values, ax=ax, linewidth=2.5, alpha=0.85, 
+                    color='#9467bd', marker='o', markersize=4)
         ax.set_xlabel('Epoch', fontweight='bold')
         ax.set_ylabel('Learning Rate', fontweight='bold')
         ax.set_title('Learning Rate Schedule', fontweight='bold', fontsize=13)
@@ -316,19 +274,13 @@ def plot_uncertainty_mtl_weights(
     if dg_weight or xbd_weight:
         if dg_weight:
             steps, values = zip(*dg_weight)
-            if SEABORN_AVAILABLE:
-                sns.lineplot(x=steps, y=values, ax=ax, label='DeepGlobe Weight', 
-                            linewidth=2.5, alpha=0.85, color='#1f77b4', marker='o', markersize=4)
-            else:
-                ax.plot(steps, values, label='DeepGlobe Weight', linewidth=2.5, alpha=0.85, color='#1f77b4', marker='o', markersize=4)
+            sns.lineplot(x=steps, y=values, ax=ax, label='DeepGlobe Weight', 
+                        linewidth=2.5, alpha=0.85, color='#1f77b4', marker='o', markersize=4)
         
         if xbd_weight:
             steps, values = zip(*xbd_weight)
-            if SEABORN_AVAILABLE:
-                sns.lineplot(x=steps, y=values, ax=ax, label='xBD Weight', 
-                            linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='s', markersize=4)
-            else:
-                ax.plot(steps, values, label='xBD Weight', linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='s', markersize=4)
+            sns.lineplot(x=steps, y=values, ax=ax, label='xBD Weight', 
+                        linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='s', markersize=4)
         
         ax.set_xlabel('Epoch', fontweight='bold')
         ax.set_ylabel('Task Weight', fontweight='bold')
@@ -382,10 +334,7 @@ def plot_final_scores(
         labels.append('Combined Score')
     
     if scores_to_plot:
-        if SEABORN_AVAILABLE:
-            colors = sns.color_palette("husl", len(labels))
-        else:
-            colors = ['#2ecc71', '#e74c3c', '#3498db', '#f39c12'][:len(labels)]
+        colors = sns.color_palette("husl", len(labels))
         bars = ax.bar(labels, [scores_to_plot[l] for l in labels], 
                      color=colors, edgecolor='black', linewidth=1.5, alpha=0.85)
         
@@ -431,11 +380,8 @@ def plot_combined_score(
     
     if combined_score:
         steps, values = zip(*combined_score)
-        if SEABORN_AVAILABLE:
-            sns.lineplot(x=steps, y=values, ax=ax, label='Combined Score', 
-                        linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=5)
-        else:
-            ax.plot(steps, values, label='Combined Score', linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=5)
+        sns.lineplot(x=steps, y=values, ax=ax, label='Combined Score', 
+                    linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=5)
         best_val = max(values)
         ax.axhline(y=best_val, color='#9467bd', linestyle=':', alpha=0.6, linewidth=2,
                   label=f'Best: {best_val:.4f}')
