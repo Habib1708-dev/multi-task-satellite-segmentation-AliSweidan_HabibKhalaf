@@ -13,6 +13,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 import warnings
 
+# Optional seaborn import - fallback to matplotlib if not available
+try:
+    import seaborn as sns
+    SEABORN_AVAILABLE = True
+except ImportError:
+    SEABORN_AVAILABLE = False
+    warnings.warn("Seaborn not available. Using matplotlib-only plotting. Install with: pip install seaborn")
+
 try:
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
     TENSORBOARD_AVAILABLE = True
@@ -22,18 +30,38 @@ except ImportError:
 
 
 def set_plot_style():
-    """Set consistent plot style for all visualizations."""
-    plt.style.use('seaborn-v0_8-whitegrid')
+    """Set consistent plot style for all visualizations using seaborn if available."""
+    if SEABORN_AVAILABLE:
+        # Use seaborn's modern style
+        sns.set_style("whitegrid", {'grid.linestyle': '--', 'grid.alpha': 0.3})
+        sns.set_palette("husl")
+    else:
+        # Fallback to matplotlib style (compatible with all matplotlib versions)
+        try:
+            # Try newer matplotlib style names first
+            plt.style.use('seaborn-v0_8-whitegrid')
+        except OSError:
+            try:
+                # Fallback to older seaborn style
+                plt.style.use('seaborn-whitegrid')
+            except OSError:
+                # Final fallback: use default matplotlib style with manual grid
+                plt.style.use('default')
+                plt.rcParams['axes.grid'] = True
+                plt.rcParams['grid.linestyle'] = '--'
+                plt.rcParams['grid.alpha'] = 0.3
+    
     plt.rcParams['figure.figsize'] = (12, 8)
     plt.rcParams['font.size'] = 11
-    plt.rcParams['axes.titlesize'] = 13
-    plt.rcParams['axes.labelsize'] = 11
+    plt.rcParams['axes.titlesize'] = 14
+    plt.rcParams['axes.labelsize'] = 12
     plt.rcParams['xtick.labelsize'] = 10
     plt.rcParams['ytick.labelsize'] = 10
     plt.rcParams['legend.fontsize'] = 10
     plt.rcParams['figure.dpi'] = 150
     plt.rcParams['savefig.dpi'] = 150
     plt.rcParams['savefig.bbox'] = 'tight'
+    plt.rcParams['axes.linewidth'] = 1.2
 
 
 def extract_tensorboard_scalars(log_dir: Path) -> Dict[str, List[Tuple[int, float]]]:
@@ -101,17 +129,24 @@ def plot_loss_curves(
     
     if dg_train_loss:
         steps, values = zip(*dg_train_loss)
-        axes[0].plot(steps, values, label='Train Loss', linewidth=2, alpha=0.8)
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=axes[0], label='Train Loss', 
+                        linewidth=2.5, alpha=0.85, marker='o', markersize=4)
+        else:
+            axes[0].plot(steps, values, label='Train Loss', linewidth=2.5, alpha=0.85, marker='o', markersize=4)
     
     if dg_val_loss:
         steps, values = zip(*dg_val_loss)
-        axes[0].plot(steps, values, label='Val Loss', linewidth=2, alpha=0.8, linestyle='--')
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=axes[0], label='Val Loss', 
+                        linewidth=2.5, alpha=0.85, linestyle='--', marker='s', markersize=4)
+        else:
+            axes[0].plot(steps, values, label='Val Loss', linewidth=2.5, alpha=0.85, linestyle='--', marker='s', markersize=4)
     
-    axes[0].set_xlabel('Epoch')
-    axes[0].set_ylabel('Loss')
-    axes[0].set_title('DeepGlobe Loss Curves')
-    axes[0].legend()
-    axes[0].grid(True, alpha=0.3)
+    axes[0].set_xlabel('Epoch', fontweight='bold')
+    axes[0].set_ylabel('Loss', fontweight='bold')
+    axes[0].set_title('DeepGlobe Loss Curves', fontweight='bold', fontsize=13)
+    axes[0].legend(loc='best', framealpha=0.9)
     
     # xBD losses
     xbd_train_loss = scalars.get('train/xbd/loss', [])
@@ -119,18 +154,25 @@ def plot_loss_curves(
     
     if xbd_train_loss:
         steps, values = zip(*xbd_train_loss)
-        axes[1].plot(steps, values, label='Train Loss', linewidth=2, alpha=0.8, color='orange')
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=axes[1], label='Train Loss', 
+                        linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='o', markersize=4)
+        else:
+            axes[1].plot(steps, values, label='Train Loss', linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='o', markersize=4)
     
     if xbd_val_loss:
         steps, values = zip(*xbd_val_loss)
-        axes[1].plot(steps, values, label='Val Loss', linewidth=2, alpha=0.8, 
-                    linestyle='--', color='red')
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=axes[1], label='Val Loss', 
+                        linewidth=2.5, alpha=0.85, linestyle='--', color='#d62728', 
+                        marker='s', markersize=4)
+        else:
+            axes[1].plot(steps, values, label='Val Loss', linewidth=2.5, alpha=0.85, linestyle='--', color='#d62728', marker='s', markersize=4)
     
-    axes[1].set_xlabel('Epoch')
-    axes[1].set_ylabel('Loss')
-    axes[1].set_title('xBD Loss Curves')
-    axes[1].legend()
-    axes[1].grid(True, alpha=0.3)
+    axes[1].set_xlabel('Epoch', fontweight='bold')
+    axes[1].set_ylabel('Loss', fontweight='bold')
+    axes[1].set_title('xBD Loss Curves', fontweight='bold', fontsize=13)
+    axes[1].legend(loc='best', framealpha=0.9)
     
     plt.tight_layout()
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
@@ -159,15 +201,19 @@ def plot_metrics_curves(
     
     if dg_miou:
         steps, values = zip(*dg_miou)
-        axes[0].plot(steps, values, label='mIoU', linewidth=2, alpha=0.8, color='green')
-        axes[0].axhline(y=max(values), color='green', linestyle=':', alpha=0.5, 
-                       label=f'Best: {max(values):.4f}')
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=axes[0], label='mIoU', 
+                        linewidth=2.5, alpha=0.85, color='#2ca02c', marker='o', markersize=5)
+        else:
+            axes[0].plot(steps, values, label='mIoU', linewidth=2.5, alpha=0.85, color='#2ca02c', marker='o', markersize=5)
+        best_val = max(values)
+        axes[0].axhline(y=best_val, color='#2ca02c', linestyle=':', alpha=0.6, linewidth=2,
+                       label=f'Best: {best_val:.4f}')
     
-    axes[0].set_xlabel('Epoch')
-    axes[0].set_ylabel('mIoU')
-    axes[0].set_title('DeepGlobe Validation mIoU')
-    axes[0].legend()
-    axes[0].grid(True, alpha=0.3)
+    axes[0].set_xlabel('Epoch', fontweight='bold')
+    axes[0].set_ylabel('mIoU', fontweight='bold')
+    axes[0].set_title('DeepGlobe Validation mIoU', fontweight='bold', fontsize=13)
+    axes[0].legend(loc='best', framealpha=0.9)
     axes[0].set_ylim(bottom=0)
     
     # xBD metrics
@@ -176,21 +222,30 @@ def plot_metrics_curves(
     
     if xbd_destroyed:
         steps, values = zip(*xbd_destroyed)
-        axes[1].plot(steps, values, label='IoU Destroyed', linewidth=2, alpha=0.8, color='red')
-        axes[1].axhline(y=max(values), color='red', linestyle=':', alpha=0.5,
-                       label=f'Best: {max(values):.4f}')
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Destroyed', 
+                        linewidth=2.5, alpha=0.85, color='#d62728', marker='o', markersize=5)
+        else:
+            axes[1].plot(steps, values, label='IoU Destroyed', linewidth=2.5, alpha=0.85, color='#d62728', marker='o', markersize=5)
+        best_val = max(values)
+        axes[1].axhline(y=best_val, color='#d62728', linestyle=':', alpha=0.6, linewidth=2,
+                       label=f'Best: {best_val:.4f}')
     
     if xbd_macro:
         steps, values = zip(*xbd_macro)
-        axes[1].plot(steps, values, label='IoU Macro', linewidth=2, alpha=0.8, color='blue')
-        axes[1].axhline(y=max(values), color='blue', linestyle=':', alpha=0.5,
-                       label=f'Best: {max(values):.4f}')
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Macro', 
+                        linewidth=2.5, alpha=0.85, color='#1f77b4', marker='s', markersize=5)
+        else:
+            axes[1].plot(steps, values, label='IoU Macro', linewidth=2.5, alpha=0.85, color='#1f77b4', marker='s', markersize=5)
+        best_val = max(values)
+        axes[1].axhline(y=best_val, color='#1f77b4', linestyle=':', alpha=0.6, linewidth=2,
+                       label=f'Best: {best_val:.4f}')
     
-    axes[1].set_xlabel('Epoch')
-    axes[1].set_ylabel('IoU')
-    axes[1].set_title('xBD Validation IoU')
-    axes[1].legend()
-    axes[1].grid(True, alpha=0.3)
+    axes[1].set_xlabel('Epoch', fontweight='bold')
+    axes[1].set_ylabel('IoU', fontweight='bold')
+    axes[1].set_title('xBD Validation IoU', fontweight='bold', fontsize=13)
+    axes[1].legend(loc='best', framealpha=0.9)
     axes[1].set_ylim(bottom=0)
     
     plt.tight_layout()
@@ -219,12 +274,15 @@ def plot_learning_rate_schedule(
     
     if lr_data:
         steps, values = zip(*lr_data)
-        ax.plot(steps, values, linewidth=2, alpha=0.8, color='purple')
-        ax.set_xlabel('Epoch')
-        ax.set_ylabel('Learning Rate')
-        ax.set_title('Learning Rate Schedule')
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=ax, linewidth=2.5, alpha=0.85, 
+                        color='#9467bd', marker='o', markersize=4)
+        else:
+            ax.plot(steps, values, linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=4)
+        ax.set_xlabel('Epoch', fontweight='bold')
+        ax.set_ylabel('Learning Rate', fontweight='bold')
+        ax.set_title('Learning Rate Schedule', fontweight='bold', fontsize=13)
         ax.set_yscale('log')
-        ax.grid(True, alpha=0.3)
     else:
         ax.text(0.5, 0.5, 'No learning rate data available', 
                ha='center', va='center', transform=ax.transAxes)
@@ -258,17 +316,24 @@ def plot_uncertainty_mtl_weights(
     if dg_weight or xbd_weight:
         if dg_weight:
             steps, values = zip(*dg_weight)
-            ax.plot(steps, values, label='DeepGlobe Weight', linewidth=2, alpha=0.8, color='blue')
+            if SEABORN_AVAILABLE:
+                sns.lineplot(x=steps, y=values, ax=ax, label='DeepGlobe Weight', 
+                            linewidth=2.5, alpha=0.85, color='#1f77b4', marker='o', markersize=4)
+            else:
+                ax.plot(steps, values, label='DeepGlobe Weight', linewidth=2.5, alpha=0.85, color='#1f77b4', marker='o', markersize=4)
         
         if xbd_weight:
             steps, values = zip(*xbd_weight)
-            ax.plot(steps, values, label='xBD Weight', linewidth=2, alpha=0.8, color='orange')
+            if SEABORN_AVAILABLE:
+                sns.lineplot(x=steps, y=values, ax=ax, label='xBD Weight', 
+                            linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='s', markersize=4)
+            else:
+                ax.plot(steps, values, label='xBD Weight', linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='s', markersize=4)
         
-        ax.set_xlabel('Epoch')
-        ax.set_ylabel('Task Weight')
-        ax.set_title('Uncertainty-Weighted MTL Task Weights')
-        ax.legend()
-        ax.grid(True, alpha=0.3)
+        ax.set_xlabel('Epoch', fontweight='bold')
+        ax.set_ylabel('Task Weight', fontweight='bold')
+        ax.set_title('Uncertainty-Weighted MTL Task Weights', fontweight='bold', fontsize=13)
+        ax.legend(loc='best', framealpha=0.9)
     else:
         ax.text(0.5, 0.5, 'No MTL weight data available\n(Uncertainty MTL not enabled)', 
                ha='center', va='center', transform=ax.transAxes)
@@ -317,21 +382,23 @@ def plot_final_scores(
         labels.append('Combined Score')
     
     if scores_to_plot:
-        colors = ['#2ecc71', '#e74c3c', '#3498db', '#f39c12']
+        if SEABORN_AVAILABLE:
+            colors = sns.color_palette("husl", len(labels))
+        else:
+            colors = ['#2ecc71', '#e74c3c', '#3498db', '#f39c12'][:len(labels)]
         bars = ax.bar(labels, [scores_to_plot[l] for l in labels], 
-                     color=colors[:len(labels)], edgecolor='black', linewidth=1.5, alpha=0.8)
+                     color=colors, edgecolor='black', linewidth=1.5, alpha=0.85)
         
         # Add value labels on bars
         for bar, label in zip(bars, labels):
             height = bar.get_height()
             ax.text(bar.get_x() + bar.get_width()/2., height,
                    f'{scores_to_plot[label]:.4f}',
-                   ha='center', va='bottom', fontweight='bold')
+                   ha='center', va='bottom', fontweight='bold', fontsize=11)
         
-        ax.set_ylabel('Score')
-        ax.set_title('Final Best Scores')
+        ax.set_ylabel('Score', fontweight='bold')
+        ax.set_title('Final Best Scores', fontweight='bold', fontsize=13)
         ax.set_ylim(bottom=0, top=1.0)
-        ax.grid(True, alpha=0.3, axis='y')
         plt.xticks(rotation=15, ha='right')
     else:
         ax.text(0.5, 0.5, 'No scores available', 
@@ -364,14 +431,19 @@ def plot_combined_score(
     
     if combined_score:
         steps, values = zip(*combined_score)
-        ax.plot(steps, values, linewidth=2, alpha=0.8, color='purple', label='Combined Score')
-        ax.axhline(y=max(values), color='purple', linestyle=':', alpha=0.5,
-                  label=f'Best: {max(values):.4f}')
-        ax.set_xlabel('Epoch')
-        ax.set_ylabel('Combined Score')
-        ax.set_title('Combined Score (0.5 * DG mIoU + 0.5 * xBD Macro IoU)')
-        ax.legend()
-        ax.grid(True, alpha=0.3)
+        if SEABORN_AVAILABLE:
+            sns.lineplot(x=steps, y=values, ax=ax, label='Combined Score', 
+                        linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=5)
+        else:
+            ax.plot(steps, values, label='Combined Score', linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=5)
+        best_val = max(values)
+        ax.axhline(y=best_val, color='#9467bd', linestyle=':', alpha=0.6, linewidth=2,
+                  label=f'Best: {best_val:.4f}')
+        ax.set_xlabel('Epoch', fontweight='bold')
+        ax.set_ylabel('Combined Score', fontweight='bold')
+        ax.set_title('Combined Score (0.5 * DG mIoU + 0.5 * xBD Macro IoU)', 
+                    fontweight='bold', fontsize=13)
+        ax.legend(loc='best', framealpha=0.9)
         ax.set_ylim(bottom=0)
     else:
         ax.text(0.5, 0.5, 'No combined score data available', 

@@ -7,6 +7,7 @@ from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from typing import Dict, Optional, Tuple, Any
 import os
+import time
 from pathlib import Path
 from tqdm import tqdm
 
@@ -94,12 +95,25 @@ def train_one_epoch_dg_only(
     # Check if OHEM is enabled
     dg_ohem = getattr(dg_train, 'ohem_sampler', None)
     
+    # Initialize GPU memory tracking
+    total_memory = None
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+        initial_memory = torch.cuda.memory_allocated() / 1024**3
+        total_memory = torch.cuda.get_device_properties(0).total_memory / 1024**3
+        print(f"  [GPU Memory] Initial: {initial_memory:.2f}GB / {total_memory:.2f}GB")
+    
     for step in pbar:
+        step_start = time.time()
+        
+        # 1. Data Loading
+        data_start = time.time()
         try:
             batch_data = next(dg_iter)
         except StopIteration:
             dg_iter = iter(dg_train)
             batch_data = next(dg_iter)
+        data_time = time.time() - data_start
         
         # Handle both (images, masks) and (images, masks, indices) formats
         if len(batch_data) == 3:
@@ -108,12 +122,18 @@ def train_one_epoch_dg_only(
             images, masks = batch_data
             indices = None
         
+        # 2. Data Transfer to GPU
+        transfer_start = time.time()
         images = images.to(device)
         masks = masks.to(device)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        transfer_time = time.time() - transfer_start
 
         optimizer.zero_grad()
 
-        # Forward with optional AMP (PyTorch 2.9+ API)
+        # 3. Forward Pass
+        forward_start = time.time()
         if scaler is not None:
             with torch.amp.autocast('cuda'):
                 logits = model.forward('deepglobe', images)
@@ -121,6 +141,11 @@ def train_one_epoch_dg_only(
         else:
             logits = model.forward('deepglobe', images)
             loss = dg_loss_fn(logits, masks)
+        
+        # Synchronize GPU before timing
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        forward_time = time.time() - forward_start
 
         # Check for NaN/Inf (hard error for pilot safety)
         if not torch.isfinite(loss):
@@ -129,7 +154,8 @@ def train_one_epoch_dg_only(
                 "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
             )
 
-        # Backward with optional AMP scaling
+        # 4. Backward Pass
+        backward_start = time.time()
         if scaler is not None:
             scaler.scale(loss).backward()
             # Unscale gradients before clipping
@@ -144,15 +170,41 @@ def train_one_epoch_dg_only(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
             optimizer.step()
         
-            dg_losses.append(loss.item())
+        # Synchronize GPU before timing
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        backward_time = time.time() - backward_start
+        
+        # 5. OHEM Update
+        ohem_start = time.time()
+        dg_losses.append(loss.item())
+        if dg_ohem is not None and indices is not None:
+            dg_ohem.update_losses(indices, [loss.item()])
+        ohem_time = time.time() - ohem_start
+        
+        total_time = time.time() - step_start
+        
+        # Print detailed breakdown every 5 steps
+        if step % 5 == 0:
+            print(f"\n  [Timing Breakdown] Step {step}:")
+            print(f"    Total: {total_time:.2f}s")
+            print(f"    ├─ Data Loading: {data_time:.2f}s ({data_time/total_time*100:.1f}%)")
+            print(f"    ├─ Data Transfer: {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%)")
+            print(f"    ├─ Forward Pass: {forward_time:.2f}s ({forward_time/total_time*100:.1f}%)")
+            print(f"    ├─ Backward Pass: {backward_time:.2f}s ({backward_time/total_time*100:.1f}%)")
+            print(f"    └─ OHEM Update: {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)")
             
-            # Update OHEM sampler with loss feedback
-            if dg_ohem is not None and indices is not None:
-                dg_ohem.update_losses(indices, [loss.item()])
-            
-            # Update progress bar with current loss
-            avg_dg_loss = sum(dg_losses) / len(dg_losses)
-            pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}'})
+            if torch.cuda.is_available() and total_memory is not None:
+                allocated = torch.cuda.memory_allocated() / 1024**3
+                reserved = torch.cuda.memory_reserved() / 1024**3
+                peak_allocated = torch.cuda.max_memory_allocated() / 1024**3
+                utilization_pct = (allocated / total_memory * 100) if total_memory > 0 else 0
+                print(f"  [GPU Memory] Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, "
+                      f"Peak: {peak_allocated:.2f}GB ({utilization_pct:.1f}% utilization)")
+        
+        # Update progress bar with current loss
+        avg_dg_loss = sum(dg_losses) / len(dg_losses)
+        pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}'})
     
     pbar.close()
     return {
@@ -437,6 +489,10 @@ def validate(
     dg_metrics = MetricAccumulator('deepglobe', num_classes=7, ignore_index=6)
     if run_xbd:
         xbd_metrics = MetricAccumulator('xbd', num_classes=5, ignore_index=None)
+    
+    # Initialize loss accumulators for validation losses
+    dg_val_losses = []
+    xbd_val_losses = []
     
     with torch.no_grad():
         # DeepGlobe validation

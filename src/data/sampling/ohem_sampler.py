@@ -126,12 +126,21 @@ class OHEMBatchSampler(Sampler):
 
     def _compute_sampling_probabilities(self) -> np.ndarray:
         """Compute sampling probabilities based on loss history."""
+        import time
+        start_time = time.time()
+        
         # Apply temperature scaling
         # Higher temperature = stronger preference for hard examples
         weights = (self.loss_history + self.eps) ** self.temperature
 
         # Normalize to probabilities
         probabilities = weights / weights.sum()
+        
+        elapsed = time.time() - start_time
+        # Log if computation takes significant time (>0.05s for large datasets)
+        if elapsed > 0.05:
+            print(f"  [OHEM] Probability computation took {elapsed:.3f}s "
+                  f"(dataset_size={self.dataset_size:,}, freq={self.prob_update_frequency})")
 
         return probabilities
 
@@ -140,6 +149,9 @@ class OHEMBatchSampler(Sampler):
         # Reset cached probabilities at start of epoch
         self._cached_probs = None
         self._last_update_batch = -1
+        
+        # Debug counter for probability recomputations
+        prob_recompute_count = 0
         
         for batch_idx in range(self.steps_per_epoch):
             self.batch_count += 1
@@ -155,11 +167,26 @@ class OHEMBatchSampler(Sampler):
                 # OHEM sampling based on loss history
                 # Check if we need to recompute probabilities
                 batches_since_update = batch_idx - self._last_update_batch
-                if (self._cached_probs is None or 
-                    batches_since_update >= self.prob_update_frequency):
+                
+                # CRITICAL: Only recompute if we've passed the threshold
+                # First OHEM batch (after warmup) will have _cached_probs = None
+                # Subsequent batches will use cached probabilities until threshold is reached
+                should_recompute = (
+                    self._cached_probs is None or 
+                    batches_since_update >= self.prob_update_frequency
+                )
+                
+                if should_recompute:
                     # Recompute probabilities
+                    prob_recompute_count += 1
                     self._cached_probs = self._compute_sampling_probabilities()
                     self._last_update_batch = batch_idx
+                    
+                    # Debug: Print first few recomputations and then every 50th
+                    if prob_recompute_count <= 3 or prob_recompute_count % 50 == 0:
+                        print(f"  [OHEM] Recomputed probabilities #{prob_recompute_count} "
+                              f"at batch {batch_idx} (batches_since_update={batches_since_update}, "
+                              f"freq={self.prob_update_frequency})")
 
                 # Use cached probabilities
                 replace = self.batch_size > self.dataset_size
@@ -171,6 +198,16 @@ class OHEMBatchSampler(Sampler):
                 ).tolist()
 
             yield batch_indices
+        
+        # Debug: Print summary at end of epoch if OHEM was active
+        if self.batch_count > self.warmup_batches:
+            ohem_batches = max(0, self.steps_per_epoch - self.warmup_batches)
+            if ohem_batches > 0:
+                # Expected: 1 initial + (ohem_batches - 1) // freq additional recomputations
+                expected_recomputes = 1 + ((ohem_batches - 1) // self.prob_update_frequency)
+                print(f"  [OHEM] Epoch summary: {prob_recompute_count} recomputations "
+                      f"for {ohem_batches} OHEM batches (expected ~{expected_recomputes}, "
+                      f"freq={self.prob_update_frequency})")
 
     def __len__(self) -> int:
         """Return number of batches per epoch."""
