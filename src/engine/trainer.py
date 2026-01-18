@@ -184,23 +184,22 @@ def train_one_epoch_dg_only(
         
         total_time = time.time() - step_start
         
-        # Print detailed breakdown every 5 steps
-        if step % 5 == 0:
-            print(f"\n  [Timing Breakdown] Step {step}:")
-            print(f"    Total: {total_time:.2f}s")
-            print(f"    ├─ Data Loading: {data_time:.2f}s ({data_time/total_time*100:.1f}%)")
-            print(f"    ├─ Data Transfer: {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%)")
-            print(f"    ├─ Forward Pass: {forward_time:.2f}s ({forward_time/total_time*100:.1f}%)")
-            print(f"    ├─ Backward Pass: {backward_time:.2f}s ({backward_time/total_time*100:.1f}%)")
-            print(f"    └─ OHEM Update: {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)")
-            
-            if torch.cuda.is_available() and total_memory is not None:
-                allocated = torch.cuda.memory_allocated() / 1024**3
-                reserved = torch.cuda.memory_reserved() / 1024**3
-                peak_allocated = torch.cuda.max_memory_allocated() / 1024**3
-                utilization_pct = (allocated / total_memory * 100) if total_memory > 0 else 0
-                print(f"  [GPU Memory] Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, "
-                      f"Peak: {peak_allocated:.2f}GB ({utilization_pct:.1f}% utilization)")
+        # Print detailed breakdown for every step
+        print(f"\n  [Timing Breakdown] Step {step}:")
+        print(f"    Total: {total_time:.2f}s")
+        print(f"    ├─ Data Loading: {data_time:.2f}s ({data_time/total_time*100:.1f}%)")
+        print(f"    ├─ Data Transfer: {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%)")
+        print(f"    ├─ Forward Pass: {forward_time:.2f}s ({forward_time/total_time*100:.1f}%)")
+        print(f"    ├─ Backward Pass: {backward_time:.2f}s ({backward_time/total_time*100:.1f}%)")
+        print(f"    └─ OHEM Update: {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)")
+        
+        if torch.cuda.is_available() and total_memory is not None:
+            allocated = torch.cuda.memory_allocated() / 1024**3
+            reserved = torch.cuda.memory_reserved() / 1024**3
+            peak_allocated = torch.cuda.max_memory_allocated() / 1024**3
+            utilization_pct = (allocated / total_memory * 100) if total_memory > 0 else 0
+            print(f"  [GPU Memory] Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, "
+                  f"Peak: {peak_allocated:.2f}GB ({utilization_pct:.1f}% utilization)")
         
         # Update progress bar with current loss
         avg_dg_loss = sum(dg_losses) / len(dg_losses)

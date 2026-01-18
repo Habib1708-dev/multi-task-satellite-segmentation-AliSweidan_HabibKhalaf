@@ -143,14 +143,24 @@ class TrainingLogger:
             task: Optional task name prefix (e.g., "deepglobe", "xbd")
         """
         prefix = f"val/{task}" if task else "val"
-        for key, value in metrics.items():
-            # Skip non-scalar metrics (lists, arrays, tensors with multiple values)
-            if isinstance(value, (list, tuple)):
-                continue
-            if hasattr(value, '__len__') and not isinstance(value, str):
-                # Skip numpy arrays, torch tensors with multiple values
-                continue
-            self.log_scalar(f"{prefix}/{key}", value, epoch)
+        
+        # Only log scalar metrics (skip per-class lists)
+        scalar_keys = ['mIoU', 'dice_macro', 'pixel_accuracy', 
+                       'iou_macro', 'iou_destroyed', 'iou_major',
+                       'dice_macro', 'dice_destroyed', 'dice_major']
+        
+        for key in scalar_keys:
+            if key in metrics:
+                value = metrics[key]
+                # Convert to float if needed, skip if not scalar
+                try:
+                    if isinstance(value, (int, float)):
+                        self.log_scalar(f"{prefix}/{key}", float(value), epoch)
+                    elif hasattr(value, 'item'):  # torch.Tensor scalar
+                        self.log_scalar(f"{prefix}/{key}", float(value.item()), epoch)
+                except (ValueError, TypeError):
+                    # Skip if conversion fails (likely not a scalar)
+                    continue
 
     def close(self):
         """Close all loggers"""

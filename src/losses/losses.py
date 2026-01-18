@@ -16,7 +16,7 @@ Rationale for Dice + Focal Loss:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Dict
+from typing import Optional, Dict, List, Tuple
 import math
 
 
@@ -331,10 +331,10 @@ class DeepGlobeLoss(nn.Module):
 
 class XBDLoss(nn.Module):
     """Combined loss for xBD task.
-    
+
     Default: CE + 0.5*Dice + 0.5*Focal (Focal ON for rare Destroyed class)
     """
-    
+
     def __init__(
         self,
         use_dice: bool = True,
@@ -345,7 +345,7 @@ class XBDLoss(nn.Module):
         focal_alpha: float = None
     ):
         """Initialize XBDLoss.
-        
+
         Args:
             use_dice: Whether to include Dice loss
             dice_weight: Weight for Dice loss component
@@ -359,32 +359,552 @@ class XBDLoss(nn.Module):
         self.dice_weight = dice_weight
         self.use_focal = use_focal
         self.focal_weight = focal_weight
-        
+
         # Initialize loss components
         self.ce_loss = nn.CrossEntropyLoss()
-        
+
         if self.use_dice:
             self.dice_loss = SoftDiceLoss(ignore_index=None)
-        
+
         if self.use_focal:
             self.focal_loss = FocalLoss(gamma=focal_gamma, alpha=focal_alpha, ignore_index=None)
-    
+
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Compute combined loss.
-        
+
         Args:
             logits: Model output [B, 5, H, W]
             target: Ground truth [B, H, W] with values in [0..4]
-        
+
         Returns:
             Scalar loss tensor
         """
         loss = self.ce_loss(logits, target)
-        
+
         if self.use_dice:
             loss = loss + self.dice_weight * self.dice_loss(logits, target)
-        
+
         if self.use_focal:
             loss = loss + self.focal_weight * self.focal_loss(logits, target)
-        
+
         return loss
+
+
+# =============================================================================
+# Advanced Loss Functions (Phase 2 Enhancements)
+# =============================================================================
+
+class UnifiedFocalLoss(nn.Module):
+    """Unified Focal Loss with asymmetric focusing for improved class imbalance handling.
+
+    Based on: "Unified Focal Loss for Dense Object Detection" (2021)
+
+    This loss combines ideas from focal loss and asymmetric loss to provide
+    better handling of class imbalance through:
+    - Focal term: (1 - pt)^gamma to focus on hard examples
+    - Asymmetric term: delta parameter for precision/recall trade-off
+
+    The loss is computed as:
+        L = -alpha * (1 - pt)^gamma * log(pt)  for positive samples
+        L = -(1 - alpha) * pt^gamma * log(1 - pt)  for negative samples
+
+    With asymmetric focusing controlled by delta.
+
+    Args:
+        alpha: Weight for positive class (default: 0.25)
+        gamma: Focusing parameter (default: 2.0)
+        delta: Asymmetry parameter (0.5 = symmetric, >0.5 = precision focus)
+        ignore_index: Class to ignore in loss computation
+    """
+
+    def __init__(
+        self,
+        alpha: float = 0.25,
+        gamma: float = 2.0,
+        delta: float = 0.6,
+        ignore_index: Optional[int] = None
+    ):
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.delta = delta
+        self.ignore_index = ignore_index
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute Unified Focal Loss.
+
+        Args:
+            logits: Model output [B, C, H, W]
+            target: Ground truth [B, H, W] with class indices
+
+        Returns:
+            Scalar loss tensor
+        """
+        target = target.long()
+        num_classes = logits.shape[1]
+
+        # Get softmax probabilities
+        probs = F.softmax(logits, dim=1)  # [B, C, H, W]
+
+        # Create valid mask for ignore_index
+        if self.ignore_index is not None:
+            valid_mask = (target != self.ignore_index)
+        else:
+            valid_mask = torch.ones_like(target, dtype=torch.bool)
+
+        # Prepare target for one-hot encoding
+        target_for_oh = target.clone()
+        if self.ignore_index is not None:
+            target_for_oh[~valid_mask] = 0
+
+        # One-hot encode target
+        target_one_hot = F.one_hot(target_for_oh, num_classes).permute(0, 3, 1, 2).float()  # [B, C, H, W]
+
+        # Compute focal weights
+        # For positive samples: weight = (1 - p)^gamma
+        # For negative samples: weight = p^gamma (asymmetric with delta)
+
+        # Positive focal weight
+        positive_weight = (1.0 - probs) ** self.gamma  # [B, C, H, W]
+
+        # Negative focal weight (asymmetric)
+        negative_weight = probs ** (self.gamma * self.delta)  # [B, C, H, W]
+
+        # Compute log probabilities (clamped for numerical stability)
+        log_probs = torch.log(probs.clamp(min=1e-7))
+        log_1_minus_probs = torch.log((1.0 - probs).clamp(min=1e-7))
+
+        # Compute loss per pixel per class
+        # Positive: -alpha * (1-p)^gamma * log(p)
+        positive_loss = -self.alpha * positive_weight * log_probs * target_one_hot
+
+        # Negative: -(1-alpha) * p^(gamma*delta) * log(1-p)
+        negative_loss = -(1.0 - self.alpha) * negative_weight * log_1_minus_probs * (1.0 - target_one_hot)
+
+        # Combine
+        loss = positive_loss + negative_loss  # [B, C, H, W]
+
+        # Sum over classes
+        loss = loss.sum(dim=1)  # [B, H, W]
+
+        # Apply valid mask
+        loss = loss * valid_mask.float()
+
+        # Mean over valid pixels
+        valid_count = valid_mask.float().sum()
+        if valid_count > 0:
+            return loss.sum() / valid_count
+        else:
+            return torch.tensor(0.0, device=logits.device, dtype=logits.dtype, requires_grad=True)
+
+
+class TopKDiceLoss(nn.Module):
+    """TopK Dice Loss focusing on the hardest K% of pixels.
+
+    Based on: "TopK Dice Loss for Medical Image Segmentation" (BMVC 2024)
+
+    This loss computes Dice only on the top-K% hardest pixels (those with
+    lowest confidence on the true class), which helps focus learning on
+    the most challenging regions of the image.
+
+    Args:
+        k: Fraction of pixels to consider (0.0-1.0, default: 0.3 = 30% hardest)
+        ignore_index: Class to ignore in loss computation
+        smooth: Smoothing term for Dice computation
+    """
+
+    def __init__(
+        self,
+        k: float = 0.3,
+        ignore_index: Optional[int] = None,
+        smooth: float = 1e-6
+    ):
+        super().__init__()
+        if not 0.0 < k <= 1.0:
+            raise ValueError(f"k must be in (0, 1], got {k}")
+        self.k = k
+        self.ignore_index = ignore_index
+        self.smooth = smooth
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute TopK Dice Loss.
+
+        Args:
+            logits: Model output [B, C, H, W]
+            target: Ground truth [B, H, W] with class indices
+
+        Returns:
+            Scalar loss tensor (1 - dice_coefficient)
+        """
+        target = target.long()
+        B, C, H, W = logits.shape
+
+        # Get softmax probabilities
+        probs = F.softmax(logits, dim=1)  # [B, C, H, W]
+
+        # Create valid mask
+        if self.ignore_index is not None:
+            valid_mask = (target != self.ignore_index)  # [B, H, W]
+        else:
+            valid_mask = torch.ones_like(target, dtype=torch.bool)
+
+        # Get probability of true class for each pixel
+        # Gather the probability at the target class
+        target_for_gather = target.clone()
+        if self.ignore_index is not None:
+            target_for_gather[~valid_mask] = 0
+
+        target_expanded = target_for_gather.unsqueeze(1)  # [B, 1, H, W]
+        pt = torch.gather(probs, dim=1, index=target_expanded).squeeze(1)  # [B, H, W]
+
+        # Flatten spatial dimensions
+        pt_flat = pt.view(B, -1)  # [B, H*W]
+        valid_flat = valid_mask.view(B, -1)  # [B, H*W]
+
+        # Compute number of pixels to select per sample
+        valid_counts = valid_flat.sum(dim=1)  # [B]
+        k_counts = (valid_counts * self.k).long().clamp(min=1)  # [B]
+
+        # Create hardness mask: select top-K% hardest pixels (lowest pt)
+        # For simplicity, we use a per-batch approach
+        hardness_mask = torch.zeros_like(pt_flat, dtype=torch.bool)  # [B, H*W]
+
+        for b in range(B):
+            if valid_counts[b] > 0:
+                # Get valid pixel confidences
+                valid_indices = valid_flat[b].nonzero(as_tuple=True)[0]
+                valid_pt = pt_flat[b, valid_indices]
+
+                # Select top-K hardest (lowest confidence)
+                k_count = k_counts[b].item()
+                if k_count > 0 and len(valid_pt) > 0:
+                    k_count = min(k_count, len(valid_pt))
+                    _, hardest_local_indices = torch.topk(valid_pt, k=k_count, largest=False)
+                    hardest_global_indices = valid_indices[hardest_local_indices]
+                    hardness_mask[b, hardest_global_indices] = True
+
+        # Reshape mask back to spatial
+        hardness_mask = hardness_mask.view(B, H, W)  # [B, H, W]
+
+        # Prepare one-hot target
+        target_for_oh = target.clone()
+        if self.ignore_index is not None:
+            target_for_oh[~valid_mask] = 0
+        target_one_hot = F.one_hot(target_for_oh, C).permute(0, 3, 1, 2).float()  # [B, C, H, W]
+
+        # Apply hardness mask
+        mask_expanded = hardness_mask.unsqueeze(1).float()  # [B, 1, H, W]
+        probs_masked = probs * mask_expanded
+        target_masked = target_one_hot * mask_expanded
+
+        # Compute Dice on masked pixels
+        probs_flat = probs_masked.view(B, C, -1)  # [B, C, H*W]
+        target_flat = target_masked.view(B, C, -1)  # [B, C, H*W]
+
+        intersection = (probs_flat * target_flat).sum(dim=2)  # [B, C]
+        union = probs_flat.sum(dim=2) + target_flat.sum(dim=2)  # [B, C]
+
+        dice_per_class = (2.0 * intersection + self.smooth) / (union + self.smooth)  # [B, C]
+
+        # Average over present classes
+        target_sum = target_flat.sum(dim=2)  # [B, C]
+        present = (target_sum > 0).float()
+
+        if self.ignore_index is not None and 0 <= self.ignore_index < C:
+            present[:, self.ignore_index] = 0.0
+
+        dice_per_class = dice_per_class * present
+        denom = present.sum(dim=1).clamp(min=1.0)
+        dice = dice_per_class.sum(dim=1) / denom
+
+        return (1.0 - dice).mean()
+
+
+class UncertaintyWeightedMTL(nn.Module):
+    """Uncertainty-weighted multi-task learning loss.
+
+    Based on: Kendall & Gal (2017) "Multi-Task Learning Using Uncertainty
+    to Weigh Losses for Scene Geometry and Semantics"
+
+    Learns task-specific log variance (log_sigma^2) parameters that
+    automatically balance task losses. Higher uncertainty = lower weight.
+
+    Loss formula:
+        L = sum_i [ 1/(2*sigma_i^2) * L_i + log(sigma_i) ]
+          = sum_i [ exp(-log_var_i) * L_i + 0.5 * log_var_i ]
+
+    where log_var_i = log(sigma_i^2) is the learnable parameter.
+
+    Args:
+        num_tasks: Number of tasks to balance (default: 2)
+        init_log_var: Initial value for log variance parameters
+    """
+
+    def __init__(self, num_tasks: int = 2, init_log_var: float = 0.0):
+        super().__init__()
+
+        # Learnable log variance for each task
+        # Initialize to init_log_var (0 means sigma = 1, equal initial weights)
+        self.log_vars = nn.Parameter(torch.full((num_tasks,), init_log_var))
+        self.num_tasks = num_tasks
+
+    def forward(
+        self,
+        losses: List[torch.Tensor]
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Compute uncertainty-weighted combined loss.
+
+        Args:
+            losses: List of task losses [L_1, L_2, ...]
+
+        Returns:
+            combined_loss: Weighted sum of losses
+            weights_info: Dict with current weights for logging
+        """
+        if len(losses) != self.num_tasks:
+            raise ValueError(f"Expected {self.num_tasks} losses, got {len(losses)}")
+
+        combined_loss = torch.tensor(0.0, device=losses[0].device, dtype=losses[0].dtype)
+        weights_info = {}
+
+        for i, (loss, log_var) in enumerate(zip(losses, self.log_vars)):
+            # Precision = 1 / sigma^2 = exp(-log_var)
+            precision = torch.exp(-log_var)
+
+            # Weighted loss + regularization
+            # L_i = precision * loss + 0.5 * log_var
+            weighted_loss = precision * loss + 0.5 * log_var
+            combined_loss = combined_loss + weighted_loss
+
+            # Log for monitoring
+            weights_info[f'task_{i}_precision'] = precision.item()
+            weights_info[f'task_{i}_log_var'] = log_var.item()
+            weights_info[f'task_{i}_sigma'] = torch.exp(0.5 * log_var).item()
+
+        return combined_loss, weights_info
+
+    def get_task_weights(self) -> List[float]:
+        """Get current task weights (precisions)."""
+        with torch.no_grad():
+            return [torch.exp(-lv).item() for lv in self.log_vars]
+
+
+class AdvancedLoss(nn.Module):
+    """Advanced composite loss combining UnifiedFocal, TopKDice, and Lovász.
+
+    This loss provides state-of-the-art performance for semantic segmentation
+    by combining three complementary loss functions:
+
+    1. UnifiedFocalLoss: Handles class imbalance with asymmetric focusing
+    2. TopKDiceLoss: Focuses on hardest pixels for better boundary learning
+    3. LovászSoftmaxLoss: Direct IoU optimization for metric alignment
+
+    Combined loss:
+        L = w_focal * L_unified_focal + w_topk * L_topk_dice + w_lovasz * L_lovasz
+
+    This loss should be used for fine-tuning after initial convergence with
+    simpler losses (CE + Dice), or when dealing with challenging datasets
+    with severe class imbalance.
+
+    Args:
+        num_classes: Number of classes
+        ignore_index: Class to ignore in loss computation
+        use_unified_focal: Whether to include UnifiedFocalLoss
+        unified_focal_alpha: Alpha for UnifiedFocalLoss
+        unified_focal_gamma: Gamma for UnifiedFocalLoss
+        unified_focal_delta: Delta (asymmetry) for UnifiedFocalLoss
+        unified_focal_weight: Weight for UnifiedFocalLoss
+        use_topk_dice: Whether to include TopKDiceLoss
+        topk_k: K fraction for TopKDiceLoss
+        topk_dice_weight: Weight for TopKDiceLoss
+        use_lovasz: Whether to include LovászSoftmaxLoss
+        lovasz_classes: "all" or "present" for LovászSoftmaxLoss
+        lovasz_weight: Weight for LovászSoftmaxLoss
+    """
+
+    def __init__(
+        self,
+        num_classes: int,
+        ignore_index: Optional[int] = None,
+        use_unified_focal: bool = True,
+        unified_focal_alpha: float = 0.25,
+        unified_focal_gamma: float = 2.0,
+        unified_focal_delta: float = 0.6,
+        unified_focal_weight: float = 0.5,
+        use_topk_dice: bool = True,
+        topk_k: float = 0.3,
+        topk_dice_weight: float = 0.5,
+        use_lovasz: bool = True,
+        lovasz_classes: str = "present",
+        lovasz_weight: float = 0.3,
+    ):
+        super().__init__()
+
+        self.num_classes = num_classes
+        self.ignore_index = ignore_index
+
+        # Store weights
+        self.unified_focal_weight = unified_focal_weight
+        self.topk_dice_weight = topk_dice_weight
+        self.lovasz_weight = lovasz_weight
+
+        # Initialize loss components
+        self.unified_focal = None
+        self.topk_dice = None
+        self.lovasz = None
+
+        if use_unified_focal:
+            self.unified_focal = UnifiedFocalLoss(
+                alpha=unified_focal_alpha,
+                gamma=unified_focal_gamma,
+                delta=unified_focal_delta,
+                ignore_index=ignore_index
+            )
+
+        if use_topk_dice:
+            self.topk_dice = TopKDiceLoss(
+                k=topk_k,
+                ignore_index=ignore_index
+            )
+
+        if use_lovasz:
+            # Import here to avoid circular imports
+            from .lovasz import LovaszSoftmaxLoss
+            self.lovasz = LovaszSoftmaxLoss(
+                classes=lovasz_classes,
+                ignore_index=ignore_index
+            )
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute combined advanced loss.
+
+        Args:
+            logits: Model output [B, C, H, W]
+            target: Ground truth [B, H, W] with class indices
+
+        Returns:
+            Scalar loss tensor
+        """
+        loss = torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
+
+        if self.unified_focal is not None:
+            loss = loss + self.unified_focal_weight * self.unified_focal(logits, target)
+
+        if self.topk_dice is not None:
+            loss = loss + self.topk_dice_weight * self.topk_dice(logits, target)
+
+        if self.lovasz is not None:
+            loss = loss + self.lovasz_weight * self.lovasz(logits, target)
+
+        return loss
+
+
+def create_loss_function(
+    task: str,
+    config: Dict,
+    device: Optional[torch.device] = None
+) -> nn.Module:
+    """Factory function to create loss function from config.
+
+    Args:
+        task: Task name ("deepglobe" or "xbd")
+        config: Configuration dictionary
+        device: Device to create tensors on
+
+    Returns:
+        Loss function module
+
+    Raises:
+        ValueError: If task or loss_type is not recognized
+    """
+    task = task.lower()
+
+    if task == "deepglobe":
+        loss_type = config.get("loss_type_lc", "ce_dice")
+        ignore_index = 6  # DeepGlobe ignore class
+        num_classes = 7
+        # Get class weights if available
+        dg_class_weights = None
+        if config.get("dg_use_class_weights", False):
+            dg_class_weights = compute_dg_class_weights(
+                config.get("dg_class_percentages", {}),
+                scheme=config.get("dg_weight_scheme", "log_inv"),
+                k=config.get("dg_weight_k", 1.02),
+                device=device
+            )
+    elif task == "xbd":
+        loss_type = config.get("loss_type_dmg", "ce_dice_focal")
+        ignore_index = None  # xBD has no ignore class
+        num_classes = 5
+        dg_class_weights = None
+    else:
+        raise ValueError(f"Unknown task: {task}. Expected 'deepglobe' or 'xbd'.")
+
+    loss_type = loss_type.lower()
+
+    if loss_type == "ce_dice":
+        # Basic CE + Dice loss
+        if task == "deepglobe":
+            return DeepGlobeLoss(
+                use_dice=True,
+                dice_weight=config.get("dice_weight", 0.5),
+                use_focal=False,
+                focal_weight=0.0,
+                dg_use_class_weights=(dg_class_weights is not None),
+                dg_class_weights=dg_class_weights
+            )
+        else:  # xbd
+            return XBDLoss(
+                use_dice=True,
+                dice_weight=config.get("dice_weight", 0.5),
+                use_focal=False,
+                focal_weight=0.0
+            )
+
+    elif loss_type == "ce_dice_focal":
+        # CE + Dice + Focal loss
+        if task == "deepglobe":
+            return DeepGlobeLoss(
+                use_dice=True,
+                dice_weight=config.get("dice_weight", 0.5),
+                use_focal=True,
+                focal_weight=0.5,
+                focal_gamma=config.get("focal_gamma", 2.0),
+                focal_alpha=config.get("focal_alpha", None),
+                dg_use_class_weights=(dg_class_weights is not None),
+                dg_class_weights=dg_class_weights
+            )
+        else:  # xbd
+            return XBDLoss(
+                use_dice=True,
+                dice_weight=config.get("dice_weight", 0.5),
+                use_focal=True,
+                focal_weight=0.5,
+                focal_gamma=config.get("focal_gamma", 2.0),
+                focal_alpha=config.get("focal_alpha", None)
+            )
+
+    elif loss_type == "advanced":
+        # Advanced loss with UnifiedFocal + TopKDice + Lovász
+        adv_config = config.get("advanced_losses", {})
+        return AdvancedLoss(
+            num_classes=num_classes,
+            ignore_index=ignore_index,
+            use_unified_focal=adv_config.get("use_unified_focal", True),
+            unified_focal_alpha=adv_config.get("unified_focal_alpha", 0.25),
+            unified_focal_gamma=adv_config.get("unified_focal_gamma", 2.0),
+            unified_focal_delta=adv_config.get("unified_focal_delta", 0.6),
+            unified_focal_weight=adv_config.get("unified_focal_weight", 0.5),
+            use_topk_dice=adv_config.get("use_topk_dice", True),
+            topk_k=adv_config.get("topk_k", 0.3),
+            topk_dice_weight=adv_config.get("topk_dice_weight", 0.5),
+            use_lovasz=adv_config.get("use_lovasz", True),
+            lovasz_classes=adv_config.get("lovasz_classes", "present"),
+            lovasz_weight=adv_config.get("lovasz_weight", 0.3),
+        )
+
+    else:
+        raise ValueError(
+            f"Unknown loss_type: {loss_type}. "
+            f"Expected 'ce_dice', 'ce_dice_focal', or 'advanced'."
+        )

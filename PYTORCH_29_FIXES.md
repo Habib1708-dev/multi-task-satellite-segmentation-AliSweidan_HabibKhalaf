@@ -308,14 +308,50 @@ def log_val_metrics(self, metrics: Dict[str, float], epoch: int, task: str = "")
 
 ---
 
+---
+
+### 4. Performance Optimization: Fast Pilot Validation
+
+**Enhancement**:
+Added `max_val_steps` parameter to limit validation batches for faster pilot testing.
+
+**Problem**:
+- Full validation takes too long for quick testing (200 DG batches + 800 xBD batches)
+- Pilot script should run in ~10-15 minutes, not 2-3 hours
+
+**Solution**:
+Updated [src/engine/trainer.py](src/engine/trainer.py) and [pilot_train_enhanced.py](pilot_train_enhanced.py):
+
+1. Added `max_val_steps` parameter to `validate()` function (line 309)
+2. Added early break in validation loops when limit is reached (lines 349, 435)
+3. Set `max_val_steps=20` in pilot script (only 20 batches per dataset)
+
+**Speed improvement** (updated to VERY FAST mode):
+- **Training**: 20 steps/epoch (vs ~1600 full)
+- **Warmup**: 10 steps/epoch (vs ~1600 full)
+- **Validation**: 5 batches/dataset (vs ~375 DG + ~1050 xBD full)
+- **Total pilot time**: ~3-5 minutes (vs 2-3 hours)
+
+**Bug fix**: Fixed early break logic - was checking `batch_count >= max_val_steps` before increment, causing off-by-one error
+
+**Files modified**:
+- [src/engine/trainer.py:309](src/engine/trainer.py#L309) - Added max_val_steps parameter
+- [src/engine/trainer.py:351,437](src/engine/trainer.py#L351) - Fixed early break logic in validation loops
+- [pilot_train_enhanced.py:202,205,215](pilot_train_enhanced.py#L202) - Set to 20/10/5 steps for smoke test
+
+**Note**: For full training, use `max_val_steps=None` (default) to validate on entire dataset.
+
+---
+
 ## Next Steps
 
 1. ✅ Run [pilot_train_enhanced.py](pilot_train_enhanced.py) with batch_size=8
 2. ✅ Verify no OOM errors and no FutureWarnings
 3. ✅ Verify no TensorBoard logging errors
 4. ✅ Check peak memory usage (~3-4GB expected)
-5. (Optional) Incrementally test batch_size=10, 12, 14 to find optimal size
-6. Run full training with [example_enhanced_training.py](example_enhanced_training.py)
+5. ✅ Verify pilot completes in ~10-15 minutes
+6. (Optional) Incrementally test batch_size=10, 12, 14 to find optimal size
+7. Run full training with [example_enhanced_training.py](example_enhanced_training.py)
 
 ---
 

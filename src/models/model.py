@@ -2,48 +2,87 @@
 """Multi-task segmentation model for DeepGlobe and xBD datasets.
 
 Architecture:
-- DeepGlobe (3ch): StemA → shared ResNet50 encoder → UNetResNet50Decoder + HeadA (7 classes)
-- xBD (6ch): StemB → shared ResNet50 encoder → UNetResNet50Decoder + HeadB (5 classes)
+- DeepGlobe (3ch): StemA → shared encoder → decoder + HeadA (7 classes)
+- xBD (6ch): StemB → shared encoder → decoder + HeadB (5 classes)
+
+Configurable components:
+- Encoder: ResNet50 (default) or EfficientNet-B4
+- Decoder: U-Net (default) or FPN
 """
 
 import torch
 import torch.nn as nn
+from typing import Optional
 
-from .decoders import UNetResNet50Decoder, HeadA, HeadB
-from .encoder import EncoderResNet50
+from .decoders import UNetResNet50Decoder, FPNDecoder, HeadA, HeadB, create_decoder
+from .encoder import EncoderResNet50, create_encoder
 from .stems import StemA, StemB
+
+# Check if EfficientNet is available
+try:
+    from .encoder import EncoderEfficientNetB4, TIMM_AVAILABLE
+except ImportError:
+    TIMM_AVAILABLE = False
 
 
 class MultiTaskSegmentationModel(nn.Module):
     """Multi-task segmentation model for DeepGlobe and xBD tasks.
-    
+
     Supports two tasks:
     - 'deepglobe': 3-channel RGB input → 7-class logits
     - 'xbd': 6-channel pre+post input → 5-class logits
-    
-    Both tasks share the same ResNet50 encoder and U-Net decoder,
-    but use task-specific stems and heads.
+
+    Both tasks share the same encoder and decoder, but use task-specific
+    stems (input adapters) and heads (output classifiers).
+
+    Architecture is configurable:
+    - encoder_type: 'resnet50' (default) or 'efficientnet_b4'
+    - decoder_type: 'unet' (default) or 'fpn'
     """
-    
-    def __init__(self, encoder_pretrained: bool = True, decoder_num_groups: int = 32):
+
+    def __init__(
+        self,
+        encoder_pretrained: bool = True,
+        decoder_num_groups: int = 32,
+        encoder_type: str = 'resnet50',
+        decoder_type: str = 'unet',
+        fpn_channels: int = 256
+    ):
         """Initialize multi-task segmentation model.
-        
+
         Args:
-            encoder_pretrained: If True, load ImageNet pretrained weights for encoder.
-            decoder_num_groups: Number of groups for GroupNorm in decoder (default: 32).
+            encoder_pretrained: If True, load ImageNet pretrained weights.
+            decoder_num_groups: Number of groups for GroupNorm in decoder.
+            encoder_type: Type of encoder ('resnet50' or 'efficientnet_b4').
+            decoder_type: Type of decoder ('unet' or 'fpn').
+            fpn_channels: Number of channels in FPN levels (only used if decoder_type='fpn').
         """
         super().__init__()
-        
+
+        self.encoder_type = encoder_type.lower()
+        self.decoder_type = decoder_type.lower()
+
         # Task-specific input stems
         self.stem_a = StemA()  # DeepGlobe: 3ch → 64ch
-        self.stem_b = StemB()   # xBD: 6ch → 64ch
-        
+        self.stem_b = StemB()  # xBD: 6ch → 64ch
+
         # Shared encoder
-        self.encoder = EncoderResNet50(pretrained=encoder_pretrained)
-        
+        self.encoder = create_encoder(
+            encoder_type=self.encoder_type,
+            pretrained=encoder_pretrained
+        )
+
+        # Get encoder channel dimensions for decoder
+        encoder_channels = self.encoder.channel_dims
+
         # Shared decoder
-        self.decoder = UNetResNet50Decoder(num_groups=decoder_num_groups)
-        
+        self.decoder = create_decoder(
+            decoder_type=self.decoder_type,
+            encoder_channels=encoder_channels,
+            num_groups=decoder_num_groups,
+            fpn_channels=fpn_channels
+        )
+
         # Task-specific heads
         self.head_a = HeadA()  # DeepGlobe: 64ch → 7ch
         self.head_b = HeadB()  # xBD: 64ch → 5ch

@@ -3,6 +3,7 @@ Training utilities including:
 - Learning rate schedulers with warmup
 - Early stopping
 - Optimizer factory
+- GPU auto-configuration
 """
 
 import torch
@@ -17,6 +18,9 @@ from torch.optim.lr_scheduler import (
     _LRScheduler
 )
 from typing import Dict, Any, Optional
+
+# Import GPU utilities
+from .gpu_utils import get_gpu_config, apply_gpu_config, get_gpu_info, print_gpu_summary
 
 
 class WarmupScheduler(_LRScheduler):
@@ -291,6 +295,35 @@ class EarlyStopping:
         self.counter = 0
         self.best_score = -float('inf') if self.mode == "max" else float('inf')
         self.early_stop = False
+
+
+def setup_training_config(
+    config: Dict[str, Any],
+    device: Optional[torch.device] = None,
+    verbose: bool = True
+) -> Dict[str, Any]:
+    """
+    Setup training configuration with automatic GPU detection.
+
+    This is a convenience function that applies GPU-detected settings
+    to the configuration and prints a summary.
+
+    Args:
+        config: Training configuration dictionary
+        device: Target device. If None, auto-detects CUDA availability.
+        verbose: Whether to print configuration summary
+
+    Returns:
+        Updated configuration dictionary with GPU-optimized settings
+    """
+    # Determine device if not specified
+    if device is None:
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+    # Apply GPU configuration
+    config = apply_gpu_config(config, device=device, verbose=verbose)
+
+    return config
 
 
 def create_early_stopping(config: Dict[str, Any]) -> Optional[EarlyStopping]:

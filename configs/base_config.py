@@ -75,7 +75,7 @@ BASE_CONFIG = {
     # - "advanced": Uses UnifiedFocal + TopKDice + Lovász (experimental)
     "loss_type_lc": "ce_dice",      # DeepGlobe loss type
     "loss_type_dmg": "ce_dice_focal",  # xBD loss type (Focal helps with rare Destroyed class)
-    
+
     # Advanced Losses Flag (convenience flag to enable advanced losses for both datasets)
     "use_advanced_losses": False,  # Set True to use UnifiedFocal + TopKDice + Lovász for both tasks
 

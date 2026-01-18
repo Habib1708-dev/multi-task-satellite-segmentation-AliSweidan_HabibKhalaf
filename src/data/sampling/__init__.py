@@ -12,6 +12,7 @@ from .sampling import (
 )
 
 from .bucket_sampler import BucketBatchSampler
+from .ohem_sampler import OHEMBatchSampler, OHEMPixelSampler
 
 __all__ = [
     'parse_pixel_distribution',
@@ -22,4 +23,6 @@ __all__ = [
     'create_xbd_weighted_sampler',
     'get_xbd_sampler',
     'BucketBatchSampler',
+    'OHEMBatchSampler',
+    'OHEMPixelSampler',
 ]
