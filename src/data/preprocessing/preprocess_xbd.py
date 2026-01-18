@@ -184,7 +184,7 @@ def find_xbd_image_pairs(
     
     Args:
         data_dir: Path to xBD dataset root (e.g., "data/raw/xBD Dataset/xbd")
-        tier: Tier name ('tier1', 'tier3', 'hold')
+        tier: Tier name ('tier1', 'tier3', 'hold', 'test')
         
     Returns:
         List of tuples: [(pre_image_path, post_image_path, post_json_path), ...]

@@ -43,7 +43,7 @@ def find_all_xbd_image_pairs(data_dir: Path, tier: str) -> List[Tuple[str, str, 
     
     Args:
         data_dir: Path to the xBD dataset root (data/raw/xBD Dataset/xbd)
-        tier: Tier name ('tier1', 'tier3', 'hold')
+        tier: Tier name ('tier1', 'tier3', 'hold', 'test')
         
     Returns:
         List of tuples: [(pre_image_path, post_image_path, post_json_path), ...]
@@ -99,7 +99,7 @@ def process_single_image_pair(
         post_image_path: Path to Post-disaster RGB image
         post_json_path: Path to Post-disaster JSON annotations
         output_base: Base output directory (data/processed/)
-        tier: Tier name ('tier1', 'tier3', 'hold')
+        tier: Tier name ('tier1', 'tier3', 'hold', 'test')
         patch_size: Size of each patch (default: 512)
         stride: Stride for sliding window (default: 484)
         image_mode: "concatenate" for 6-channel or "siamese" for separate streams
@@ -220,7 +220,7 @@ def process_xbd_dataset(
     Args:
         data_dir: Path to xBD dataset root (data/raw/xBD Dataset/xbd)
         output_base: Base output directory (data/processed/)
-        tiers: List of tiers to process (default: ['tier1', 'tier3', 'hold'])
+        tiers: List of tiers to process (default: ['tier1', 'tier3', 'hold', 'test'])
         num_workers: Number of parallel workers (default: CPU count)
         patch_size: Size of each patch (default: 512)
         stride: Stride for sliding window (default: 484)

@@ -181,11 +181,12 @@ def get_xbd_split(
     Mapping:
     - 'train' -> tier3
     - 'val' or 'validation' -> hold
+    - 'test' -> test
     
     Note: xBD uses 'val' (not 'valid') to distinguish from DeepGlobe's 'valid'.
     
     Args:
-        split_name: One of 'train', 'val', 'validation'
+        split_name: One of 'train', 'val', 'validation', 'test'
         metadata_path: Optional path to xbd_master_registry.csv
         
     Returns:
@@ -201,7 +202,8 @@ def get_xbd_split(
     # Map split names to tiers
     split_to_tier = {
         'train': 'tier3',
-        'val': 'hold'
+        'val': 'hold',
+        'test': 'test'
     }
     
     if split_name not in split_to_tier:
