@@ -280,7 +280,7 @@ def create_dataloaders(
         dg_steps = max(1, len(dg_train_dataset) // batch_size)
         xbd_steps = max(1, len(xbd_train_dataset) // batch_size)
         
-        # Create OHEM samplers
+        # Create OHEM samplers with adaptive probability update frequency
         dg_ohem_sampler = OHEMBatchSampler(
             dataset_size=len(dg_train_dataset),
             batch_size=batch_size,
@@ -288,6 +288,7 @@ def create_dataloaders(
             temperature=ohem_config.get("temperature", 1.0),
             warmup_batches=ohem_config.get("warmup_batches", 100),
             eps=ohem_config.get("eps", 0.1),
+            prob_update_frequency=ohem_config.get("prob_update_frequency", None),  # None = adaptive
             seed=seed
         )
         
@@ -298,11 +299,14 @@ def create_dataloaders(
             temperature=ohem_config.get("temperature", 1.0),
             warmup_batches=ohem_config.get("warmup_batches", 100),
             eps=ohem_config.get("eps", 0.1),
+            prob_update_frequency=ohem_config.get("prob_update_frequency", None),  # None = adaptive
             seed=seed
         )
         
         print(f"  DeepGlobe OHEM: {dg_steps} steps/epoch, warmup={ohem_config.get('warmup_batches', 100)} batches")
+        print(f"    Probability update frequency: every {dg_ohem_sampler.prob_update_frequency} batches")
         print(f"  xBD OHEM: {xbd_steps} steps/epoch, warmup={ohem_config.get('warmup_batches', 100)} batches")
+        print(f"    Probability update frequency: every {xbd_ohem_sampler.prob_update_frequency} batches")
         
         # Create dataloaders with OHEM batch samplers
         dg_train = DataLoader(
