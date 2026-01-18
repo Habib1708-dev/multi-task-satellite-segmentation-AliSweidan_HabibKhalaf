@@ -395,7 +395,9 @@ def validate(
     xbd_val: DataLoader,
     device: torch.device,
     run_xbd: bool = True,
-    max_val_steps: Optional[int] = None
+    max_val_steps: Optional[int] = None,
+    dg_loss_fn: Optional[nn.Module] = None,
+    xbd_loss_fn: Optional[nn.Module] = None
 ) -> Dict[str, float]:
     """Run validation for both tasks (or DG-only if run_xbd=False).
 
@@ -406,9 +408,11 @@ def validate(
         device: Device to validate on
         run_xbd: Whether to run xBD validation (default: True)
         max_val_steps: Maximum number of validation batches per dataset (None = full validation)
+        dg_loss_fn: Optional DeepGlobe loss function for computing validation loss
+        xbd_loss_fn: Optional xBD loss function for computing validation loss
 
     Returns:
-        Dictionary with validation metrics
+        Dictionary with validation metrics including losses if loss functions provided
     """
     model.eval()
     
@@ -459,6 +463,11 @@ def validate(
             masks = masks.to(device)
 
             logits = model.forward('deepglobe', images)
+            
+            # Compute validation loss if loss function provided
+            if dg_loss_fn is not None:
+                val_loss = dg_loss_fn(logits, masks)
+                dg_val_losses.append(val_loss.item())
             
             # CRITICAL: Check if batch has any valid pixels after filtering ignore_index
             valid_mask = masks != 6
@@ -557,14 +566,28 @@ def validate(
                 masks = masks.to(device)
 
                 logits = model.forward('xbd', images)
+                
+                # Compute validation loss if loss function provided
+                if xbd_loss_fn is not None:
+                    val_loss = xbd_loss_fn(logits, masks)
+                    xbd_val_losses.append(val_loss.item())
+                
                 xbd_metrics.update(logits, masks)
             xbd_pbar.close()
     
     # Compute metrics
     dg_results = dg_metrics.compute()
     
+    # Compute average validation losses
+    if dg_val_losses:
+        dg_results['loss'] = sum(dg_val_losses) / len(dg_val_losses)
+    
     if run_xbd:
         xbd_results = xbd_metrics.compute()
+        
+        # Compute average validation loss for xBD
+        if xbd_val_losses:
+            xbd_results['loss'] = sum(xbd_val_losses) / len(xbd_val_losses)
         
         # Final debug checks for DeepGlobe
         cm_final = dg_metrics.confusion_matrix.get_confusion_matrix()
@@ -574,8 +597,10 @@ def validate(
         
         return {
             'dg_mIoU': dg_results['mIoU'],
+            'dg_loss': dg_results.get('loss', None),
             'xbd_iou_destroyed': xbd_results['iou_destroyed'],
             'xbd_iou_macro': xbd_results['iou_macro'],
+            'xbd_loss': xbd_results.get('loss', None),
             **dg_results,
             **{f'xbd_{k}': v for k, v in xbd_results.items()}
         }
@@ -583,6 +608,7 @@ def validate(
         # DG-only mode (warm-up stage)
         return {
             'dg_mIoU': dg_results['mIoU'],
+            'dg_loss': dg_results.get('loss', None),
             **dg_results
         }
 
@@ -771,13 +797,23 @@ def train_multi_task(
 
             # Validate (DG-only or full if validate_xbd_during_warmup=True)
             if validate_xbd_during_warmup:
-                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, max_val_steps=max_val_steps)
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, 
+                                     max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn, 
+                                     xbd_loss_fn=xbd_loss_fn)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
                       f"xBD IoU_destroyed: {val_metrics.get('xbd_iou_destroyed', -1.0):.4f}, "
                       f"xBD macro IoU: {val_metrics.get('xbd_iou_macro', -1.0):.4f}")
             else:
-                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False, max_val_steps=max_val_steps)
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False, 
+                                      max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}")
+            
+            # Log validation loss during warmup if available
+            if logger is not None:
+                if 'dg_loss' in val_metrics and val_metrics['dg_loss'] is not None:
+                    logger.log_scalar("val/deepglobe/loss", val_metrics['dg_loss'], epoch)
+                if validate_xbd_during_warmup and 'xbd_loss' in val_metrics and val_metrics['xbd_loss'] is not None:
+                    logger.log_scalar("val/xbd/loss", val_metrics['xbd_loss'], epoch)
             
             # Update best scores
             if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
@@ -827,7 +863,9 @@ def train_multi_task(
                 logger.log_scalar("train/xbd/loss", train_metrics['xbd_train_loss'], epoch)
 
             # Validate (full multi-task)
-            val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, max_val_steps=max_val_steps)
+            val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, 
+                                 max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn, 
+                                 xbd_loss_fn=xbd_loss_fn)
             
             print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
                   f"xBD IoU_destroyed: {val_metrics['xbd_iou_destroyed']:.4f}, "
@@ -866,6 +904,12 @@ def train_multi_task(
                     'iou_macro': val_metrics['xbd_iou_macro']
                 }, epoch, task="xbd")
                 logger.log_scalar("val/combined_score", combined_score, epoch)
+                
+                # Log validation losses
+                if 'dg_loss' in val_metrics and val_metrics['dg_loss'] is not None:
+                    logger.log_scalar("val/deepglobe/loss", val_metrics['dg_loss'], epoch)
+                if 'xbd_loss' in val_metrics and val_metrics['xbd_loss'] is not None:
+                    logger.log_scalar("val/xbd/loss", val_metrics['xbd_loss'], epoch)
 
             # Save checkpoints (with updated best_scores)
             checkpoint_manager.save_checkpoints(

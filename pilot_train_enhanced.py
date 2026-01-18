@@ -48,6 +48,7 @@ from src.losses.losses import compute_dg_class_weights, create_loss_function, Un
 from src.utils.training_utils import create_optimizer, create_scheduler, create_early_stopping
 from src.utils.logger import create_logger
 from src.utils.gpu_utils import get_gpu_config, print_gpu_summary
+from src.utils.plotting import generate_training_plots
 
 
 def parse_args():
@@ -354,10 +355,39 @@ def main():
 
         print(f"\nCheckpoints saved to: {checkpoint_dir}")
 
+        # Generate training plots
         if config["logging"]["use_tensorboard"]:
             print(f"\nView training logs:")
             print(f"  tensorboard --logdir={config['logging']['log_dir']}")
             print(f"  Then open: http://localhost:6006")
+            
+            # Generate plots from TensorBoard logs
+            plots_dir = checkpoint_dir / "plots"
+            # TensorBoard SummaryWriter creates event files in log_dir
+            # Use the logger's log_dir if available, otherwise construct from config
+            if logger is not None and hasattr(logger, 'log_dir'):
+                log_dir = logger.log_dir
+            else:
+                log_base = Path(config["logging"]["log_dir"])
+                # SummaryWriter may create timestamped subdirectories, find the most recent one
+                if log_base.exists():
+                    # Look for event files in subdirectories
+                    event_files = list(log_base.glob("**/events.out.tfevents.*"))
+                    if event_files:
+                        # Use the directory of the most recent event file
+                        log_dir = max(event_files, key=lambda p: p.stat().st_mtime).parent
+                    else:
+                        # Fallback to base directory
+                        log_dir = log_base
+                else:
+                    log_dir = log_base
+            
+            generate_training_plots(
+                log_dir=log_dir,
+                best_scores=best_scores,
+                output_dir=plots_dir,
+                run_name=run_name
+            )
 
         print(f"\nConfiguration Used:")
         print(f"  Encoder: {encoder_type}")
