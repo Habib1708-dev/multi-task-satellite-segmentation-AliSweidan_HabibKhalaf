@@ -146,7 +146,7 @@ BASE_CONFIG = {
     # ============================================================================
     
     "data_root": "data/processed",
-    "deepglobe_train_path": "data/processed/deepglobe/train",
+    "deepglobe_train_path": "data/processed/deepglobe_v2/train",  # Updated to use v2 splits
     "xbd_train_path": "data/processed/xbd/tier3",  # Using tier3 for training
     "xbd_val_path": "data/processed/xbd/hold",     # Using hold for validation
     
