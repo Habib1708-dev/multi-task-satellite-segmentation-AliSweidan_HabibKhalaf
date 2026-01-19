@@ -117,8 +117,10 @@ BASE_CONFIG = {
 
     # When enabled, task weights are learned automatically using
     # homoscedastic uncertainty (Kendall & Gal, 2017)
+    # RECOMMENDED: Enabled by default for production training due to dataset imbalance
+    # (DeepGlobe: ~14K samples, xBD: ~57K samples - 4x difference)
     "uncertainty_mtl": {
-        "enabled": False,               # Enable uncertainty-weighted MTL
+        "enabled": True,                # Enable uncertainty-weighted MTL (recommended for production)
         "num_tasks": 2,                 # Number of tasks (DeepGlobe + xBD)
         "init_log_var": 0.0,           # Initial log variance (0.0 = equal weights)
     },
