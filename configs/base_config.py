@@ -77,7 +77,8 @@ BASE_CONFIG = {
     "loss_type_dmg": "ce_dice_focal",  # xBD loss type (Focal helps with rare Destroyed class)
 
     # Advanced Losses Flag (convenience flag to enable advanced losses for both datasets)
-    "use_advanced_losses": False,  # Set True to use UnifiedFocal + TopKDice + Lovász for both tasks
+    # PRODUCTION DEFAULT: Enabled for optimal performance with UnifiedFocal + TopKDice + Lovász
+    "use_advanced_losses": True,  # Set True to use UnifiedFocal + TopKDice + Lovász for both tasks
 
     # Focal Loss Parameters
     "focal_alpha": 0.25,
@@ -130,10 +131,14 @@ BASE_CONFIG = {
     # ============================================================================
     
     # Encoder Configuration
-    "encoder_type": "efficientnet_b4",  # Options: "resnet50", "efficientnet_b4" (NEW DEFAULT per implementation plan)
+    # PRODUCTION DEFAULT: ResNet50 for better memory efficiency and speed on 8GB+ GPUs
+    # EfficientNet-B4 + FPN requires ~50-60% more memory and can cause slowdowns on 8GB GPUs
+    "encoder_type": "resnet50",  # Options: "resnet50", "efficientnet_b4"
     
     # Decoder Configuration
-    "decoder_type": "fpn",  # Options: "unet", "fpn", "deeplabv3" (UPDATED to fpn per implementation plan)
+    # PRODUCTION DEFAULT: U-Net for better memory efficiency and proven stability
+    # FPN offers better multi-scale features but requires more memory
+    "decoder_type": "unet",  # Options: "unet", "fpn", "deeplabv3"
     "fpn_channels": 256,  # FPN decoder channels (only used if decoder_type="fpn")
     
     # ============================================================================
@@ -198,7 +203,7 @@ BASE_CONFIG = {
     # ============================================================================
 
     "ohem": {
-        "enabled": False,              # Enable OHEM batch sampling
+        "enabled": True,               # PRODUCTION DEFAULT: Enable OHEM batch sampling for hard example mining
         "temperature": 1.0,            # Hardness preference (higher = more focus on hard examples)
         "warmup_batches": 100,         # Uniform sampling before OHEM kicks in
         "eps": 0.1,                    # Small constant to avoid zero probability
