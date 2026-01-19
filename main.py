@@ -173,7 +173,8 @@ def validate_args(args):
         errors.append("--warmup-epochs must be >= 0")
     
     if args.warmup_epochs >= args.epochs:
-        errors.append("--warmup-epochs must be < --epochs")
+        errors.append(f"--warmup-epochs ({args.warmup_epochs}) must be < --epochs ({args.epochs})")
+        errors.append("  Hint: For smoke tests with few epochs, try --warmup-epochs 1 or 0")
     
     if args.resume is not None:
         resume_path = Path(args.resume)
@@ -496,7 +497,7 @@ def verify_plots(
     
     # Save verification report
     report_path = plots_dir / "verification_report.txt"
-    with open(report_path, 'w') as f:
+    with open(report_path, 'w', encoding='utf-8') as f:
         f.write("Plot Verification Report\n")
         f.write("=" * 80 + "\n\n")
         f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
@@ -538,8 +539,13 @@ def main():
         args.max_steps_per_epoch = 20
         args.warmup_steps_per_epoch = 10
         args.max_val_steps = 5
+        # For smoke test with 2 epochs, use 1 warmup epoch so we get 1 multi-task epoch
+        if args.warmup_epochs >= args.epochs:
+            args.warmup_epochs = 1
         print("\n[SMOKE TEST MODE ENABLED]")
         print("  Epochs: 2")
+        print(f"  Warmup epochs: {args.warmup_epochs} (Stage A: DG-only)")
+        print(f"  Multi-task epochs: {args.epochs - args.warmup_epochs} (Stage B)")
         print("  Max steps per epoch: 20")
         print("  Warmup steps per epoch: 10")
         print("  Max validation steps: 5")
