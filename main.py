@@ -287,19 +287,19 @@ def load_checkpoint(
     # Load model state
     if 'model_state_dict' in checkpoint:
         model.load_state_dict(checkpoint['model_state_dict'])
-        print("  ✓ Model state loaded")
+        print("  Model state loaded")
     else:
         raise ValueError("Checkpoint missing 'model_state_dict'")
     
     # Load optimizer state
     if 'optimizer_state_dict' in checkpoint:
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        print("  ✓ Optimizer state loaded")
+        print("  Optimizer state loaded")
     
     # Load scheduler state
     if scheduler is not None and 'scheduler_state_dict' in checkpoint:
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-        print("  ✓ Scheduler state loaded")
+        print("  Scheduler state loaded")
     
     # Get start epoch
     start_epoch = checkpoint.get('epoch', 0) + 1
@@ -451,11 +451,11 @@ def verify_plots(
     for plot_file in expected_plots:
         plot_path = plots_dir / plot_file
         if plot_path.exists():
-            print(f"  ✓ {plot_file} exists")
-            verification_report.append(f"✓ {plot_file} exists")
+            print(f"  [OK] {plot_file} exists")
+            verification_report.append(f"[OK] {plot_file} exists")
         else:
-            print(f"  ✗ {plot_file} MISSING")
-            verification_report.append(f"✗ {plot_file} MISSING")
+            print(f"  [MISSING] {plot_file} MISSING")
+            verification_report.append(f"[MISSING] {plot_file} MISSING")
             all_passed = False
     
     # Extract TensorBoard scalars for comparison
@@ -470,11 +470,11 @@ def verify_plots(
         required_metrics = ['dg_mIoU', 'xbd_iou_destroyed', 'combined']
         for metric in required_metrics:
             if metric in best_scores:
-                print(f"  ✓ best_scores['{metric}'] = {best_scores[metric]:.4f}")
-                verification_report.append(f"✓ best_scores['{metric}'] = {best_scores[metric]:.4f}")
+                print(f"  [OK] best_scores['{metric}'] = {best_scores[metric]:.4f}")
+                verification_report.append(f"[OK] best_scores['{metric}'] = {best_scores[metric]:.4f}")
             else:
-                print(f"  ✗ best_scores['{metric}'] MISSING")
-                verification_report.append(f"✗ best_scores['{metric}'] MISSING")
+                print(f"  [MISSING] best_scores['{metric}'] MISSING")
+                verification_report.append(f"[MISSING] best_scores['{metric}'] MISSING")
                 all_passed = False
         
         # Verify key metrics exist in TensorBoard logs
@@ -486,14 +486,14 @@ def verify_plots(
         ]
         for metric in key_metrics:
             if metric in scalars:
-                print(f"  ✓ TensorBoard metric '{metric}' found ({len(scalars[metric])} points)")
-                verification_report.append(f"✓ TensorBoard metric '{metric}' found")
+                print(f"  [OK] TensorBoard metric '{metric}' found ({len(scalars[metric])} points)")
+                verification_report.append(f"[OK] TensorBoard metric '{metric}' found")
             else:
-                print(f"  ⚠ TensorBoard metric '{metric}' not found (may be normal)")
-                verification_report.append(f"⚠ TensorBoard metric '{metric}' not found")
-    else:
-        print("  ⚠ No TensorBoard data found for verification")
-        verification_report.append("⚠ No TensorBoard data found")
+                print(f"  [WARN] TensorBoard metric '{metric}' not found (may be normal)")
+                verification_report.append(f"[WARN] TensorBoard metric '{metric}' not found")
+        else:
+            print("  [WARN] No TensorBoard data found for verification")
+            verification_report.append("[WARN] No TensorBoard data found")
     
     # Save verification report
     report_path = plots_dir / "verification_report.txt"
@@ -512,9 +512,9 @@ def verify_plots(
     print(f"\n  Verification report saved to: {report_path}")
     
     if all_passed:
-        print("\n  ✓ All verification checks passed!")
+        print("\n  [OK] All verification checks passed!")
     else:
-        print("\n  ⚠ Some verification checks failed or had warnings")
+        print("\n  [WARN] Some verification checks failed or had warnings")
     
     return all_passed
 
@@ -821,7 +821,7 @@ def main():
         print(f"  Early Stopping: {'Enabled' if config['early_stopping']['enabled'] else 'Disabled'}")
         print(f"  Curriculum Learning: {'Enabled' if use_curriculum else 'Disabled'}")
         
-        print("\n✓ Training completed successfully!")
+        print("\n[OK] Training completed successfully!")
         
     except RuntimeError as e:
         if "out of memory" in str(e).lower():

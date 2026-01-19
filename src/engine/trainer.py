@@ -187,11 +187,11 @@ def train_one_epoch_dg_only(
         # Print detailed breakdown for every step
         print(f"\n  [Timing Breakdown] Step {step}:")
         print(f"    Total: {total_time:.2f}s")
-        print(f"    ├─ Data Loading: {data_time:.2f}s ({data_time/total_time*100:.1f}%)")
-        print(f"    ├─ Data Transfer: {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%)")
-        print(f"    ├─ Forward Pass: {forward_time:.2f}s ({forward_time/total_time*100:.1f}%)")
-        print(f"    ├─ Backward Pass: {backward_time:.2f}s ({backward_time/total_time*100:.1f}%)")
-        print(f"    └─ OHEM Update: {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)")
+        print(f"    - Data Loading: {data_time:.2f}s ({data_time/total_time*100:.1f}%)")
+        print(f"    - Data Transfer: {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%)")
+        print(f"    - Forward Pass: {forward_time:.2f}s ({forward_time/total_time*100:.1f}%)")
+        print(f"    - Backward Pass: {backward_time:.2f}s ({backward_time/total_time*100:.1f}%)")
+        print(f"    - OHEM Update: {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)")
 
         if torch.cuda.is_available() and total_memory is not None:
             allocated = torch.cuda.memory_allocated() / 1024**3
@@ -571,7 +571,7 @@ def validate(
                 invalid_count = invalid_mask.sum().item()
                 if invalid_count > 0:
                     invalid_values = torch.unique(masks[invalid_mask])
-                    print(f"[DEBUG DG] ⚠️ WARNING: {invalid_count} pixels with invalid class IDs: {invalid_values.tolist()}")
+                    print(f"[DEBUG DG] WARNING: {invalid_count} pixels with invalid class IDs: {invalid_values.tolist()}")
                 else:
                     print(f"[DEBUG DG] All mask values in valid range [0-6]")
                 
@@ -849,6 +849,9 @@ def train_multi_task(
             # Log training loss
             if logger is not None:
                 logger.log_scalar("train/deepglobe/loss", train_metrics['dg_train_loss'], epoch)
+                # Log learning rate during warmup too
+                current_lr = optimizer.param_groups[0]['lr']
+                logger.log_learning_rate(current_lr, epoch)
 
             # Validate (DG-only or full if validate_xbd_during_warmup=True)
             if validate_xbd_during_warmup:

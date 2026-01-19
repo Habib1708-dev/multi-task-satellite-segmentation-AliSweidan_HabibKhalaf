@@ -89,6 +89,66 @@ def extract_tensorboard_scalars(log_dir: Path) -> Dict[str, List[Tuple[int, floa
     return scalars
 
 
+def filter_latest_run_steps(steps_values: List[Tuple[int, float]]) -> List[Tuple[int, float]]:
+    """
+    Filter steps to only include the most recent continuous sequence.
+    This handles cases where TensorBoard has data from multiple runs.
+    
+    Strategy:
+    1. Work backwards from the end to find where a new run started
+    2. A new run is detected when step values decrease significantly (by more than 1)
+    3. Take all entries from the start of the most recent run to the end
+    4. For multiple values at the same step, keep only the last one (most recent)
+    
+    Args:
+        steps_values: List of (step, value) tuples
+        
+    Returns:
+        Filtered list containing only the most recent run's data, with one value per step
+    """
+    if not steps_values:
+        return []
+    
+    if len(steps_values) == 1:
+        return steps_values
+    
+    # Work backwards to find where the most recent run starts
+    # A run starts when we see a step that's significantly smaller than the previous step
+    steps, values = zip(*steps_values)
+    steps = list(steps)
+    values = list(values)
+    
+    # Start from the end and work backwards
+    # Find the first position (from the end) where step decreases by more than 1
+    # This indicates the start of the most recent run
+    start_idx = len(steps) - 1
+    
+    for i in range(len(steps) - 1, 0, -1):
+        # If current step is significantly smaller than next step, we've found the start
+        if steps[i] < steps[i-1] - 1:
+            # Found a gap indicating a new run started
+            start_idx = i
+            break
+        # Also check if we've reached step 1 (definite start of a run)
+        if steps[i] == 1:
+            start_idx = i
+            break
+    
+    # Take everything from start_idx onwards
+    filtered = list(zip(steps[start_idx:], values[start_idx:]))
+    
+    # For multiple values at the same step, keep only the LAST one (most recent)
+    # This ensures we show the final value for each epoch, not an average or earlier value
+    # Metrics are logged once per epoch (at the end), so multiple values at same step
+    # indicate either multiple runs or logging issues - we want the most recent one
+    step_to_last_value = {}
+    for step, value in filtered:
+        step_to_last_value[step] = value  # This keeps the last value for each step
+    
+    # Convert back to list, sorted by step
+    return sorted(step_to_last_value.items())
+
+
 def plot_loss_curves(
     scalars: Dict[str, List[Tuple[int, float]]],
     output_path: Path,
@@ -106,53 +166,61 @@ def plot_loss_curves(
     fig, axes = plt.subplots(1, 2, figsize=figsize)
     
     # DeepGlobe losses
-    dg_train_loss = scalars.get('train/deepglobe/loss', [])
-    dg_val_loss = scalars.get('val/deepglobe/loss', [])
+    dg_train_loss = filter_latest_run_steps(scalars.get('train/deepglobe/loss', []))
+    dg_val_loss = filter_latest_run_steps(scalars.get('val/deepglobe/loss', []))
     
     all_dg_steps = []
     if dg_train_loss:
         steps, values = zip(*dg_train_loss)
         all_dg_steps.extend(steps)
         sns.lineplot(x=steps, y=values, ax=axes[0], label='Train Loss', 
-                    linewidth=2.5, alpha=0.85, marker='o', markersize=4, ci=None)
+                    linewidth=2.5, alpha=0.85, marker='o', markersize=4, errorbar=None)
     
     if dg_val_loss:
         steps, values = zip(*dg_val_loss)
         all_dg_steps.extend(steps)
         sns.lineplot(x=steps, y=values, ax=axes[0], label='Val Loss', 
-                    linewidth=2.5, alpha=0.85, linestyle='--', marker='s', markersize=4, ci=None)
+                    linewidth=2.5, alpha=0.85, linestyle='--', marker='s', markersize=4, errorbar=None)
     
     axes[0].set_xlabel('Epoch', fontweight='bold')
     axes[0].set_ylabel('Loss', fontweight='bold')
     axes[0].set_title('DeepGlobe Loss Curves', fontweight='bold', fontsize=13)
     axes[0].legend(loc='best', framealpha=0.9)
     if all_dg_steps:
-        axes[0].set_xlim(left=min(all_dg_steps), right=max(all_dg_steps))
+        x_min, x_max = min(all_dg_steps), max(all_dg_steps)
+        if x_min == x_max:
+            axes[0].set_xlim(left=x_min - 1, right=x_max + 1)
+        else:
+            axes[0].set_xlim(left=x_min, right=x_max)
     
     # xBD losses
-    xbd_train_loss = scalars.get('train/xbd/loss', [])
-    xbd_val_loss = scalars.get('val/xbd/loss', [])
+    xbd_train_loss = filter_latest_run_steps(scalars.get('train/xbd/loss', []))
+    xbd_val_loss = filter_latest_run_steps(scalars.get('val/xbd/loss', []))
     
     all_xbd_steps = []
     if xbd_train_loss:
         steps, values = zip(*xbd_train_loss)
         all_xbd_steps.extend(steps)
         sns.lineplot(x=steps, y=values, ax=axes[1], label='Train Loss', 
-                    linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='o', markersize=4, ci=None)
+                    linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='o', markersize=4, errorbar=None)
     
     if xbd_val_loss:
         steps, values = zip(*xbd_val_loss)
         all_xbd_steps.extend(steps)
         sns.lineplot(x=steps, y=values, ax=axes[1], label='Val Loss', 
                     linewidth=2.5, alpha=0.85, linestyle='--', color='#d62728', 
-                    marker='s', markersize=4, ci=None)
+                    marker='s', markersize=4, errorbar=None)
     
     axes[1].set_xlabel('Epoch', fontweight='bold')
     axes[1].set_ylabel('Loss', fontweight='bold')
     axes[1].set_title('xBD Loss Curves', fontweight='bold', fontsize=13)
     axes[1].legend(loc='best', framealpha=0.9)
     if all_xbd_steps:
-        axes[1].set_xlim(left=min(all_xbd_steps), right=max(all_xbd_steps))
+        x_min, x_max = min(all_xbd_steps), max(all_xbd_steps)
+        if x_min == x_max:
+            axes[1].set_xlim(left=x_min - 1, right=x_max + 1)
+        else:
+            axes[1].set_xlim(left=x_min, right=x_max)
     
     plt.tight_layout()
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
@@ -163,6 +231,7 @@ def plot_loss_curves(
 def plot_metrics_curves(
     scalars: Dict[str, List[Tuple[int, float]]],
     output_path: Path,
+    best_scores: Optional[Dict[str, float]] = None,
     figsize: Tuple[int, int] = (14, 6)
 ):
     """
@@ -171,21 +240,26 @@ def plot_metrics_curves(
     Args:
         scalars: Dictionary of scalar metrics from TensorBoard
         output_path: Path to save the plot
+        best_scores: Optional dictionary with best scores (used for best value lines)
         figsize: Figure size
     """
     set_plot_style()
     fig, axes = plt.subplots(1, 2, figsize=figsize)
     
     # DeepGlobe metrics
-    dg_miou = scalars.get('val/deepglobe/mIoU', [])
+    dg_miou = filter_latest_run_steps(scalars.get('val/deepglobe/mIoU', []))
     
     dg_steps = []
     if dg_miou:
         steps, values = zip(*dg_miou)
         dg_steps.extend(steps)
         sns.lineplot(x=steps, y=values, ax=axes[0], label='mIoU', 
-                    linewidth=2.5, alpha=0.85, color='#2ca02c', marker='o', markersize=5, ci=None)
-        best_val = max(values)
+                    linewidth=2.5, alpha=0.85, color='#2ca02c', marker='o', markersize=5, errorbar=None)
+        # Use best_scores dict if provided, otherwise use max from filtered values
+        if best_scores and 'dg_mIoU' in best_scores:
+            best_val = best_scores['dg_mIoU']
+        else:
+            best_val = max(values)
         axes[0].axhline(y=best_val, color='#2ca02c', linestyle=':', alpha=0.6, linewidth=2,
                        label=f'Best: {best_val:.4f}')
     
@@ -195,19 +269,27 @@ def plot_metrics_curves(
     axes[0].legend(loc='best', framealpha=0.9)
     axes[0].set_ylim(bottom=0)
     if dg_steps:
-        axes[0].set_xlim(left=min(dg_steps), right=max(dg_steps))
+        x_min, x_max = min(dg_steps), max(dg_steps)
+        if x_min == x_max:
+            axes[0].set_xlim(left=x_min - 1, right=x_max + 1)
+        else:
+            axes[0].set_xlim(left=x_min, right=x_max)
     
     # xBD metrics
-    xbd_destroyed = scalars.get('val/xbd/iou_destroyed', [])
-    xbd_macro = scalars.get('val/xbd/iou_macro', [])
+    xbd_destroyed = filter_latest_run_steps(scalars.get('val/xbd/iou_destroyed', []))
+    xbd_macro = filter_latest_run_steps(scalars.get('val/xbd/iou_macro', []))
     
     xbd_steps = []
     if xbd_destroyed:
         steps, values = zip(*xbd_destroyed)
         xbd_steps.extend(steps)
         sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Destroyed', 
-                    linewidth=2.5, alpha=0.85, color='#d62728', marker='o', markersize=5, ci=None)
-        best_val = max(values)
+                    linewidth=2.5, alpha=0.85, color='#d62728', marker='o', markersize=5, errorbar=None)
+        # Use best_scores dict if provided, otherwise use max from filtered values
+        if best_scores and 'xbd_iou_destroyed' in best_scores:
+            best_val = best_scores['xbd_iou_destroyed']
+        else:
+            best_val = max(values)
         axes[1].axhline(y=best_val, color='#d62728', linestyle=':', alpha=0.6, linewidth=2,
                        label=f'Best: {best_val:.4f}')
     
@@ -215,7 +297,7 @@ def plot_metrics_curves(
         steps, values = zip(*xbd_macro)
         xbd_steps.extend(steps)
         sns.lineplot(x=steps, y=values, ax=axes[1], label='IoU Macro', 
-                    linewidth=2.5, alpha=0.85, color='#1f77b4', marker='s', markersize=5, ci=None)
+                    linewidth=2.5, alpha=0.85, color='#1f77b4', marker='s', markersize=5, errorbar=None)
         best_val = max(values)
         axes[1].axhline(y=best_val, color='#1f77b4', linestyle=':', alpha=0.6, linewidth=2,
                        label=f'Best: {best_val:.4f}')
@@ -226,7 +308,11 @@ def plot_metrics_curves(
     axes[1].legend(loc='best', framealpha=0.9)
     axes[1].set_ylim(bottom=0)
     if xbd_steps:
-        axes[1].set_xlim(left=min(xbd_steps), right=max(xbd_steps))
+        x_min, x_max = min(xbd_steps), max(xbd_steps)
+        if x_min == x_max:
+            axes[1].set_xlim(left=x_min - 1, right=x_max + 1)
+        else:
+            axes[1].set_xlim(left=x_min, right=x_max)
     
     plt.tight_layout()
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
@@ -250,17 +336,21 @@ def plot_learning_rate_schedule(
     set_plot_style()
     fig, ax = plt.subplots(figsize=figsize)
     
-    lr_data = scalars.get('training/learning_rate', [])
+    lr_data = filter_latest_run_steps(scalars.get('training/learning_rate', []))
     
     if lr_data:
         steps, values = zip(*lr_data)
         sns.lineplot(x=steps, y=values, ax=ax, linewidth=2.5, alpha=0.85, 
-                    color='#9467bd', marker='o', markersize=4, ci=None)
+                    color='#9467bd', marker='o', markersize=4, errorbar=None)
         ax.set_xlabel('Epoch', fontweight='bold')
         ax.set_ylabel('Learning Rate', fontweight='bold')
         ax.set_title('Learning Rate Schedule', fontweight='bold', fontsize=13)
         ax.set_yscale('log')
-        ax.set_xlim(left=min(steps), right=max(steps))
+        x_min, x_max = min(steps), max(steps)
+        if x_min == x_max:
+            ax.set_xlim(left=x_min - 1, right=x_max + 1)
+        else:
+            ax.set_xlim(left=x_min, right=x_max)
     else:
         ax.text(0.5, 0.5, 'No learning rate data available', 
                ha='center', va='center', transform=ax.transAxes)
@@ -288,8 +378,8 @@ def plot_uncertainty_mtl_weights(
     set_plot_style()
     fig, ax = plt.subplots(figsize=figsize)
     
-    dg_weight = scalars.get('train/mtl/dg_weight', [])
-    xbd_weight = scalars.get('train/mtl/xbd_weight', [])
+    dg_weight = filter_latest_run_steps(scalars.get('train/mtl/dg_weight', []))
+    xbd_weight = filter_latest_run_steps(scalars.get('train/mtl/xbd_weight', []))
     
     all_mtl_steps = []
     if dg_weight or xbd_weight:
@@ -297,20 +387,24 @@ def plot_uncertainty_mtl_weights(
             steps, values = zip(*dg_weight)
             all_mtl_steps.extend(steps)
             sns.lineplot(x=steps, y=values, ax=ax, label='DeepGlobe Weight', 
-                        linewidth=2.5, alpha=0.85, color='#1f77b4', marker='o', markersize=4, ci=None)
+                        linewidth=2.5, alpha=0.85, color='#1f77b4', marker='o', markersize=4, errorbar=None)
         
         if xbd_weight:
             steps, values = zip(*xbd_weight)
             all_mtl_steps.extend(steps)
             sns.lineplot(x=steps, y=values, ax=ax, label='xBD Weight', 
-                        linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='s', markersize=4, ci=None)
+                        linewidth=2.5, alpha=0.85, color='#ff7f0e', marker='s', markersize=4, errorbar=None)
         
         ax.set_xlabel('Epoch', fontweight='bold')
         ax.set_ylabel('Task Weight', fontweight='bold')
         ax.set_title('Uncertainty-Weighted MTL Task Weights', fontweight='bold', fontsize=13)
         ax.legend(loc='best', framealpha=0.9)
         if all_mtl_steps:
-            ax.set_xlim(left=min(all_mtl_steps), right=max(all_mtl_steps))
+            x_min, x_max = min(all_mtl_steps), max(all_mtl_steps)
+            if x_min == x_max:
+                ax.set_xlim(left=x_min - 1, right=x_max + 1)
+            else:
+                ax.set_xlim(left=x_min, right=x_max)
     else:
         ax.text(0.5, 0.5, 'No MTL weight data available\n(Uncertainty MTL not enabled)', 
                ha='center', va='center', transform=ax.transAxes)
@@ -388,6 +482,7 @@ def plot_final_scores(
 def plot_combined_score(
     scalars: Dict[str, List[Tuple[int, float]]],
     output_path: Path,
+    best_scores: Optional[Dict[str, float]] = None,
     figsize: Tuple[int, int] = (10, 6)
 ):
     """
@@ -396,27 +491,40 @@ def plot_combined_score(
     Args:
         scalars: Dictionary of scalar metrics from TensorBoard
         output_path: Path to save the plot
+        best_scores: Optional dictionary with best scores (used for best value line)
         figsize: Figure size
     """
     set_plot_style()
     fig, ax = plt.subplots(figsize=figsize)
     
-    combined_score = scalars.get('val/combined_score', [])
+    combined_score = filter_latest_run_steps(scalars.get('val/combined_score', []))
     
     if combined_score:
         steps, values = zip(*combined_score)
-        sns.lineplot(x=steps, y=values, ax=ax, label='Combined Score', 
-                    linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=5, ci=None)
-        best_val = max(values)
-        ax.axhline(y=best_val, color='#9467bd', linestyle=':', alpha=0.6, linewidth=2,
-                  label=f'Best: {best_val:.4f}')
-        ax.set_xlabel('Epoch', fontweight='bold')
-        ax.set_ylabel('Combined Score', fontweight='bold')
-        ax.set_title('Combined Score (0.5 * DG mIoU + 0.5 * xBD Macro IoU)', 
-                    fontweight='bold', fontsize=13)
-        ax.legend(loc='best', framealpha=0.9)
-        ax.set_ylim(bottom=0)
-        ax.set_xlim(left=min(steps), right=max(steps))
+        
+        if steps:
+            sns.lineplot(x=steps, y=values, ax=ax, label='Combined Score', 
+                        linewidth=2.5, alpha=0.85, color='#9467bd', marker='o', markersize=5, errorbar=None)
+            
+            # Use best_scores dict if provided, otherwise use max from filtered values
+            if best_scores and 'combined' in best_scores:
+                best_val = best_scores['combined']
+            else:
+                best_val = max(values) if values else 0.0
+            
+            ax.axhline(y=best_val, color='#9467bd', linestyle=':', alpha=0.6, linewidth=2,
+                      label=f'Best: {best_val:.4f}')
+            ax.set_xlabel('Epoch', fontweight='bold')
+            ax.set_ylabel('Combined Score', fontweight='bold')
+            ax.set_title('Combined Score (0.5 * DG mIoU + 0.5 * xBD Macro IoU)', 
+                        fontweight='bold', fontsize=13)
+            ax.legend(loc='best', framealpha=0.9)
+            ax.set_ylim(bottom=0)
+            x_min, x_max = min(steps), max(steps)
+            if x_min == x_max:
+                ax.set_xlim(left=x_min - 1, right=x_max + 1)
+            else:
+                ax.set_xlim(left=x_min, right=x_max)
     else:
         ax.text(0.5, 0.5, 'No combined score data available', 
                ha='center', va='center', transform=ax.transAxes)
@@ -468,13 +576,13 @@ def generate_training_plots(
     # Generate all plots
     try:
         plot_loss_curves(scalars, output_dir / "loss_curves.png")
-        plot_metrics_curves(scalars, output_dir / "metrics_curves.png")
+        plot_metrics_curves(scalars, output_dir / "metrics_curves.png", best_scores=best_scores)
         plot_learning_rate_schedule(scalars, output_dir / "learning_rate.png")
         plot_uncertainty_mtl_weights(scalars, output_dir / "mtl_weights.png")
-        plot_combined_score(scalars, output_dir / "combined_score.png")
+        plot_combined_score(scalars, output_dir / "combined_score.png", best_scores=best_scores)
         plot_final_scores(best_scores, output_dir / "final_scores.png")
         
-        print(f"\n  ✓ All plots generated successfully!")
+        print(f"\n  All plots generated successfully!")
         print(f"  Plots saved to: {output_dir}")
         return True
         
