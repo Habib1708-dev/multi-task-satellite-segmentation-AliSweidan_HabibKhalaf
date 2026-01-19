@@ -28,6 +28,10 @@ from src.utils.metrics import MetricAccumulator
 from src.utils.gpu_utils import get_gpu_config, print_gpu_summary
 from torch.utils.data import DataLoader
 from tqdm import tqdm
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend
 import matplotlib.pyplot as plt
 import seaborn as sns
 
@@ -39,12 +43,17 @@ def parse_args():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
-    # Required arguments
-    parser.add_argument(
+    # Checkpoint selection (either --checkpoint or --latest required)
+    checkpoint_group = parser.add_mutually_exclusive_group(required=True)
+    checkpoint_group.add_argument(
         "--checkpoint",
         type=str,
-        required=True,
         help="Path to checkpoint file (.pth) to load"
+    )
+    checkpoint_group.add_argument(
+        "--latest",
+        action="store_true",
+        help="Automatically use the most recent checkpoint from checkpoints/ directory"
     )
     
     # Test configuration
@@ -118,15 +127,49 @@ def parse_args():
     return parser.parse_args()
 
 
+def find_latest_checkpoint(checkpoints_dir: Path = Path("checkpoints"), checkpoint_type: str = "best_combined") -> Optional[Path]:
+    """
+    Find the most recent checkpoint by scanning timestamped directories.
+    
+    Args:
+        checkpoints_dir: Base directory containing checkpoint runs
+        checkpoint_type: Type of checkpoint to find ('best_combined', 'best_dg_miou', 'best_xbd_destroyed')
+        
+    Returns:
+        Path to the latest checkpoint file, or None if not found
+    """
+    if not checkpoints_dir.exists():
+        return None
+    
+    # Find all timestamped checkpoint directories
+    checkpoint_dirs = []
+    for item in checkpoints_dir.iterdir():
+        if item.is_dir() and (item / "checkpoints").exists():
+            checkpoint_file = item / "checkpoints" / f"{checkpoint_type}.pth"
+            if checkpoint_file.exists():
+                checkpoint_dirs.append((item, checkpoint_file))
+    
+    if not checkpoint_dirs:
+        return None
+    
+    # Sort by modification time (newest first)
+    checkpoint_dirs.sort(key=lambda x: x[0].stat().st_mtime, reverse=True)
+    
+    return checkpoint_dirs[0][1]
+
+
 def validate_args(args):
     """Validate command line arguments."""
     errors = []
     
-    checkpoint_path = Path(args.checkpoint)
-    if not checkpoint_path.exists():
-        errors.append(f"Checkpoint file not found: {args.checkpoint}")
-    elif not checkpoint_path.is_file():
-        errors.append(f"Checkpoint path is not a file: {args.checkpoint}")
+    # Note: --latest is handled in main() before calling validate_args
+    # At this point, args.checkpoint should already be set if --latest was used
+    if args.checkpoint:
+        checkpoint_path = Path(args.checkpoint)
+        if not checkpoint_path.exists():
+            errors.append(f"Checkpoint file not found: {args.checkpoint}")
+        elif not checkpoint_path.is_file():
+            errors.append(f"Checkpoint path is not a file: {args.checkpoint}")
     
     if args.batch_size is not None and args.batch_size <= 0:
         errors.append("--batch-size must be > 0")
@@ -350,7 +393,7 @@ def evaluate_test_set(
     task: str,
     num_classes: int,
     ignore_index: Optional[int] = None
-) -> Dict[str, float]:
+) -> Tuple[Dict[str, float], torch.Tensor]:
     """
     Evaluate model on a test set.
     
@@ -363,7 +406,7 @@ def evaluate_test_set(
         ignore_index: Class index to ignore (for DeepGlobe)
         
     Returns:
-        Dictionary with test metrics
+        Tuple of (metrics_dict, confusion_matrix)
     """
     model.eval()
     
@@ -400,10 +443,11 @@ def evaluate_test_set(
     
     pbar.close()
     
-    # Compute final metrics
+    # Compute final metrics and get confusion matrix
     final_metrics = metrics.compute()
+    confusion_matrix = metrics.confusion_matrix.get_confusion_matrix()
     
-    return final_metrics
+    return final_metrics, confusion_matrix
 
 
 def save_test_results(
@@ -618,6 +662,439 @@ def visualize_predictions(
     print(f"  Saved {sample_count} visualizations to: {output_dir}")
 
 
+def set_plot_style():
+    """Set consistent plot style for all visualizations."""
+    sns.set_style("whitegrid", {'grid.linestyle': '--', 'grid.alpha': 0.3})
+    sns.set_palette("husl")
+    plt.rcParams['figure.figsize'] = (12, 8)
+    plt.rcParams['font.size'] = 11
+    plt.rcParams['axes.titlesize'] = 14
+    plt.rcParams['axes.labelsize'] = 12
+    plt.rcParams['xtick.labelsize'] = 10
+    plt.rcParams['ytick.labelsize'] = 10
+    plt.rcParams['legend.fontsize'] = 10
+    plt.rcParams['figure.dpi'] = 150
+    plt.rcParams['savefig.dpi'] = 150
+    plt.rcParams['savefig.bbox'] = 'tight'
+
+
+def plot_confusion_matrix(
+    confusion_matrix: torch.Tensor,
+    class_names: list,
+    task_name: str,
+    output_path: Path,
+    ignore_index: Optional[int] = None
+):
+    """
+    Plot confusion matrix as a heatmap.
+    
+    Args:
+        confusion_matrix: Confusion matrix tensor [num_classes, num_classes]
+        class_names: List of class names
+        task_name: Task name for title
+        output_path: Path to save the plot
+        ignore_index: Class index to ignore (if any)
+    """
+    set_plot_style()
+    
+    # Convert to numpy and normalize
+    cm = confusion_matrix.cpu().numpy().astype(np.float32)
+    
+    # Normalize by row (percentage of true class)
+    cm_normalized = cm / (cm.sum(axis=1, keepdims=True) + 1e-8) * 100
+    
+    # Create figure
+    fig, axes = plt.subplots(1, 2, figsize=(20, 8))
+    
+    # Plot raw counts
+    sns.heatmap(
+        cm, 
+        annot=True, 
+        fmt='d', 
+        cmap='Blues',
+        xticklabels=class_names,
+        yticklabels=class_names,
+        ax=axes[0],
+        cbar_kws={'label': 'Count'}
+    )
+    axes[0].set_title(f'{task_name} - Confusion Matrix (Counts)', fontsize=16, fontweight='bold')
+    axes[0].set_xlabel('Predicted', fontsize=12)
+    axes[0].set_ylabel('True', fontsize=12)
+    axes[0].tick_params(axis='x', rotation=45)
+    axes[0].tick_params(axis='y', rotation=0)
+    
+    # Plot normalized percentages
+    sns.heatmap(
+        cm_normalized,
+        annot=True,
+        fmt='.1f',
+        cmap='Blues',
+        xticklabels=class_names,
+        yticklabels=class_names,
+        ax=axes[1],
+        cbar_kws={'label': 'Percentage (%)'}
+    )
+    axes[1].set_title(f'{task_name} - Confusion Matrix (Normalized %)', fontsize=16, fontweight='bold')
+    axes[1].set_xlabel('Predicted', fontsize=12)
+    axes[1].set_ylabel('True', fontsize=12)
+    axes[1].tick_params(axis='x', rotation=45)
+    axes[1].tick_params(axis='y', rotation=0)
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved confusion matrix to: {output_path}")
+
+
+def plot_per_class_metrics(
+    iou_per_class: list,
+    dice_per_class: Optional[list],
+    class_names: list,
+    task_name: str,
+    output_path: Path
+):
+    """
+    Plot per-class IoU and Dice metrics as bar charts.
+    
+    Args:
+        iou_per_class: List of IoU values per class
+        dice_per_class: Optional list of Dice values per class
+        class_names: List of class names
+        task_name: Task name for title
+        output_path: Path to save the plot
+    """
+    set_plot_style()
+    
+    num_classes = len(class_names)
+    x = np.arange(num_classes)
+    width = 0.35
+    
+    fig, ax = plt.subplots(figsize=(14, 8))
+    
+    # Plot IoU
+    bars1 = ax.bar(x - width/2, iou_per_class[:num_classes], width, label='IoU', alpha=0.8)
+    
+    # Plot Dice if available
+    if dice_per_class is not None:
+        bars2 = ax.bar(x + width/2, dice_per_class[:num_classes], width, label='Dice', alpha=0.8)
+    
+    ax.set_xlabel('Class', fontsize=12)
+    ax.set_ylabel('Score', fontsize=12)
+    ax.set_title(f'{task_name} - Per-Class Metrics', fontsize=16, fontweight='bold')
+    ax.set_xticks(x)
+    ax.set_xticklabels(class_names, rotation=45, ha='right')
+    ax.set_ylim([0, 1.0])
+    ax.legend()
+    ax.grid(axis='y', alpha=0.3)
+    
+    # Add value labels on bars
+    for i, (bar, iou_val) in enumerate(zip(bars1, iou_per_class[:num_classes])):
+        height = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                f'{iou_val:.3f}', ha='center', va='bottom', fontsize=9)
+    
+    if dice_per_class is not None:
+        for i, (bar, dice_val) in enumerate(zip(bars2, dice_per_class[:num_classes])):
+            height = bar.get_height()
+            ax.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                    f'{dice_val:.3f}', ha='center', va='bottom', fontsize=9)
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved per-class metrics to: {output_path}")
+
+
+def plot_test_metrics_summary(
+    dg_results: Dict[str, float],
+    xbd_results: Dict[str, float],
+    output_path: Path
+):
+    """
+    Plot test metrics summary as bar charts for each task.
+    
+    Args:
+        dg_results: DeepGlobe test results
+        xbd_results: xBD test results
+        output_path: Path to save the plot
+    """
+    set_plot_style()
+    
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+    
+    # DeepGlobe metrics
+    dg_metrics = {
+        'mIoU': dg_results.get('mIoU', 0.0),
+        'Dice (Macro)': dg_results.get('dice_macro', 0.0),
+        'Pixel Accuracy': dg_results.get('pixel_accuracy', 0.0)
+    }
+    
+    bars1 = axes[0].bar(dg_metrics.keys(), dg_metrics.values(), alpha=0.8, color='steelblue')
+    axes[0].set_title('DeepGlobe Test Metrics', fontsize=14, fontweight='bold')
+    axes[0].set_ylabel('Score', fontsize=12)
+    axes[0].set_ylim([0, 1.0])
+    axes[0].grid(axis='y', alpha=0.3)
+    axes[0].tick_params(axis='x', rotation=45)
+    
+    # Add value labels
+    for bar, val in zip(bars1, dg_metrics.values()):
+        height = bar.get_height()
+        axes[0].text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                    f'{val:.4f}', ha='center', va='bottom', fontsize=10)
+    
+    # xBD metrics
+    xbd_metrics = {
+        'IoU (Macro)': xbd_results.get('iou_macro', 0.0),
+        'Dice (Macro)': xbd_results.get('dice_macro', 0.0),
+        'IoU (Destroyed)': xbd_results.get('iou_destroyed', 0.0),
+        'Dice (Destroyed)': xbd_results.get('dice_destroyed', 0.0)
+    }
+    
+    bars2 = axes[1].bar(xbd_metrics.keys(), xbd_metrics.values(), alpha=0.8, color='coral')
+    axes[1].set_title('xBD Test Metrics', fontsize=14, fontweight='bold')
+    axes[1].set_ylabel('Score', fontsize=12)
+    axes[1].set_ylim([0, 1.0])
+    axes[1].grid(axis='y', alpha=0.3)
+    axes[1].tick_params(axis='x', rotation=45)
+    
+    # Add value labels
+    for bar, val in zip(bars2, xbd_metrics.values()):
+        height = bar.get_height()
+        axes[1].text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                    f'{val:.4f}', ha='center', va='bottom', fontsize=10)
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved test metrics summary to: {output_path}")
+
+
+def plot_training_vs_test(
+    train_metrics: Dict[str, float],
+    test_metrics: Dict[str, Dict[str, float]],
+    output_path: Path
+):
+    """
+    Plot comparison between training validation metrics and test metrics.
+    
+    Args:
+        train_metrics: Dictionary with training best scores (from checkpoint metadata)
+        test_metrics: Dictionary with test results for each task
+        output_path: Path to save the plot
+    """
+    set_plot_style()
+    
+    if not train_metrics:
+        print("  Skipping training vs test plot: No training metrics available")
+        return
+    
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+    
+    # DeepGlobe comparison
+    if 'deepglobe' in test_metrics and 'dg_mIoU' in train_metrics:
+        dg_train_val = train_metrics.get('dg_mIoU', 0.0)
+        dg_test = test_metrics['deepglobe'].get('mIoU', 0.0)
+        
+        metrics = ['Validation (Train)', 'Test']
+        values = [dg_train_val, dg_test]
+        colors = ['steelblue', 'coral']
+        
+        bars = axes[0].bar(metrics, values, alpha=0.8, color=colors)
+        axes[0].set_title('DeepGlobe: Training Validation vs Test', fontsize=14, fontweight='bold')
+        axes[0].set_ylabel('mIoU', fontsize=12)
+        axes[0].set_ylim([0, max(values) * 1.2 if max(values) > 0 else 1.0])
+        axes[0].grid(axis='y', alpha=0.3)
+        
+        # Add value labels
+        for bar, val in zip(bars, values):
+            height = bar.get_height()
+            axes[0].text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                        f'{val:.4f}', ha='center', va='bottom', fontsize=11, fontweight='bold')
+    
+    # xBD comparison
+    if 'xbd' in test_metrics and 'xbd_iou_destroyed' in train_metrics:
+        xbd_train_val = train_metrics.get('xbd_iou_destroyed', 0.0)
+        xbd_test = test_metrics['xbd'].get('iou_destroyed', 0.0)
+        
+        metrics = ['Validation (Train)', 'Test']
+        values = [xbd_train_val, xbd_test]
+        colors = ['steelblue', 'coral']
+        
+        bars = axes[1].bar(metrics, values, alpha=0.8, color=colors)
+        axes[1].set_title('xBD: Training Validation vs Test (IoU Destroyed)', fontsize=14, fontweight='bold')
+        axes[1].set_ylabel('IoU (Destroyed)', fontsize=12)
+        axes[1].set_ylim([0, max(values) * 1.2 if max(values) > 0 else 1.0])
+        axes[1].grid(axis='y', alpha=0.3)
+        
+        # Add value labels
+        for bar, val in zip(bars, values):
+            height = bar.get_height()
+            axes[1].text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                        f'{val:.4f}', ha='center', va='bottom', fontsize=11, fontweight='bold')
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved training vs test comparison to: {output_path}")
+
+
+def plot_combined_metrics_overview(
+    dg_results: Dict[str, float],
+    xbd_results: Dict[str, float],
+    output_path: Path
+):
+    """
+    Plot combined metrics overview showing all key metrics side-by-side.
+    
+    Args:
+        dg_results: DeepGlobe test results
+        xbd_results: xBD test results
+        output_path: Path to save the plot
+    """
+    set_plot_style()
+    
+    fig, ax = plt.subplots(figsize=(14, 8))
+    
+    # Prepare data
+    categories = []
+    values = []
+    colors_list = []
+    
+    # DeepGlobe metrics
+    categories.extend(['DG mIoU', 'DG Dice', 'DG Pixel Acc'])
+    values.extend([
+        dg_results.get('mIoU', 0.0),
+        dg_results.get('dice_macro', 0.0),
+        dg_results.get('pixel_accuracy', 0.0)
+    ])
+    colors_list.extend(['steelblue', 'steelblue', 'steelblue'])
+    
+    # xBD metrics
+    categories.extend(['xBD IoU (Macro)', 'xBD Dice (Macro)', 'xBD IoU (Destroyed)', 'xBD Dice (Destroyed)'])
+    values.extend([
+        xbd_results.get('iou_macro', 0.0),
+        xbd_results.get('dice_macro', 0.0),
+        xbd_results.get('iou_destroyed', 0.0),
+        xbd_results.get('dice_destroyed', 0.0)
+    ])
+    colors_list.extend(['coral', 'coral', 'coral', 'coral'])
+    
+    # Create bar chart
+    bars = ax.bar(categories, values, alpha=0.8, color=colors_list)
+    ax.set_title('Combined Test Metrics Overview', fontsize=16, fontweight='bold')
+    ax.set_ylabel('Score', fontsize=12)
+    ax.set_ylim([0, 1.0])
+    ax.set_xticklabels(categories, rotation=45, ha='right')
+    ax.grid(axis='y', alpha=0.3)
+    
+    # Add value labels
+    for bar, val in zip(bars, values):
+        height = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                f'{val:.4f}', ha='center', va='bottom', fontsize=10)
+    
+    # Add vertical separator between tasks
+    ax.axvline(x=2.5, color='gray', linestyle='--', linewidth=1, alpha=0.5)
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    print(f"  Saved combined metrics overview to: {output_path}")
+
+
+def generate_test_plots(
+    results: Dict[str, Dict[str, float]],
+    confusion_matrices: Dict[str, torch.Tensor],
+    train_metrics: Dict[str, float],
+    output_dir: Path
+):
+    """
+    Generate all test evaluation plots.
+    
+    Args:
+        results: Dictionary with test results for each task
+        confusion_matrices: Dictionary with confusion matrices for each task
+        train_metrics: Dictionary with training best scores
+        output_dir: Directory to save plots
+    """
+    plots_dir = output_dir / "plots"
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    
+    print("\n[Generating Test Evaluation Plots]")
+    
+    # Class names
+    dg_class_names = ['Urban', 'Agriculture', 'Range', 'Forest', 'Water', 'Barren', 'Unknown']
+    xbd_class_names = ['Background', 'No Damage', 'Minor', 'Major', 'Destroyed']
+    
+    # 1. Confusion matrices
+    if 'deepglobe' in confusion_matrices:
+        plot_confusion_matrix(
+            confusion_matrices['deepglobe'],
+            dg_class_names,
+            'DeepGlobe',
+            plots_dir / 'confusion_matrix_deepglobe.png',
+            ignore_index=6
+        )
+    
+    if 'xbd' in confusion_matrices:
+        plot_confusion_matrix(
+            confusion_matrices['xbd'],
+            xbd_class_names,
+            'xBD',
+            plots_dir / 'confusion_matrix_xbd.png'
+        )
+    
+    # 2. Per-class metrics
+    if 'deepglobe' in results:
+        plot_per_class_metrics(
+            results['deepglobe'].get('iou_per_class', []),
+            None,  # Dice not separately stored for DG
+            dg_class_names,
+            'DeepGlobe',
+            plots_dir / 'per_class_metrics_deepglobe.png'
+        )
+    
+    if 'xbd' in results:
+        plot_per_class_metrics(
+            results['xbd'].get('iou_per_class', []),
+            results['xbd'].get('dice_per_class', []),
+            xbd_class_names,
+            'xBD',
+            plots_dir / 'per_class_metrics_xbd.png'
+        )
+    
+    # 3. Test metrics summary
+    if 'deepglobe' in results and 'xbd' in results:
+        plot_test_metrics_summary(
+            results['deepglobe'],
+            results['xbd'],
+            plots_dir / 'test_metrics_summary.png'
+        )
+    
+    # 4. Training vs test comparison
+    if train_metrics:
+        plot_training_vs_test(
+            train_metrics,
+            results,
+            plots_dir / 'training_vs_test.png'
+        )
+    
+    # 5. Combined metrics overview
+    if 'deepglobe' in results and 'xbd' in results:
+        plot_combined_metrics_overview(
+            results['deepglobe'],
+            results['xbd'],
+            plots_dir / 'combined_metrics_overview.png'
+        )
+    
+    print(f"\n  All plots saved to: {plots_dir}")
+
+
 def main():
     """Main test/evaluation function."""
     # Parse and validate arguments
@@ -633,6 +1110,16 @@ def main():
         print("  Batch size: 4")
         print("  Visualizations: Disabled")
     
+    # Handle --latest flag before validation
+    if args.latest:
+        print("\n[Finding latest checkpoint]")
+        latest_checkpoint = find_latest_checkpoint()
+        if latest_checkpoint is None:
+            print("  ERROR: No checkpoint found in checkpoints/ directory")
+            sys.exit(1)
+        args.checkpoint = str(latest_checkpoint)
+        print(f"  Using latest checkpoint: {latest_checkpoint}")
+    
     validate_args(args)
     
     print("=" * 80)
@@ -647,7 +1134,23 @@ def main():
     gpu_config = get_gpu_config(device)
     print_gpu_summary(device)
     
-    # Load configuration
+    # Resolve checkpoint path (handle --latest flag)
+    checkpoint_path = Path(args.checkpoint)
+    
+    # Auto-load config.json from checkpoint directory if available
+    checkpoint_dir = checkpoint_path.parent.parent  # Go from checkpoints/run/checkpoints/file.pth to checkpoints/run/
+    config_json_path = checkpoint_dir / "config.json"
+    
+    if config_json_path.exists() and args.config is None:
+        print(f"\n[Auto-loading config from checkpoint directory]")
+        print(f"  Found config.json: {config_json_path}")
+        args.config = str(config_json_path)
+    elif args.config is None:
+        print(f"\n[Using default BASE_CONFIG]")
+        print(f"  No config.json found in checkpoint directory: {checkpoint_dir}")
+        print(f"  Using BASE_CONFIG defaults")
+    
+    # Load configuration (will use checkpoint's config.json if found)
     config = load_config(args.config)
     
     # Determine batch size
@@ -658,7 +1161,6 @@ def main():
         print(f"\nUsing auto-detected batch size: {batch_size}")
     
     # Infer architecture from checkpoint or config
-    checkpoint_path = Path(args.checkpoint)
     encoder_type, decoder_type = infer_architecture_from_checkpoint(checkpoint_path, config)
     
     # Override with CLI args if provided
@@ -706,9 +1208,10 @@ def main():
     
     # Evaluate on test sets
     results = {}
+    confusion_matrices = {}
     
     # DeepGlobe test
-    dg_results = evaluate_test_set(
+    dg_results, dg_cm = evaluate_test_set(
         model,
         dg_test,
         device,
@@ -717,6 +1220,7 @@ def main():
         ignore_index=6
     )
     results['deepglobe'] = dg_results
+    confusion_matrices['deepglobe'] = dg_cm
     
     print(f"\n[DeepGlobe Test Results]")
     print(f"  mIoU: {dg_results['mIoU']:.4f}")
@@ -724,7 +1228,7 @@ def main():
     print(f"  Pixel Accuracy: {dg_results['pixel_accuracy']:.4f}")
     
     # xBD test
-    xbd_results = evaluate_test_set(
+    xbd_results, xbd_cm = evaluate_test_set(
         model,
         xbd_test,
         device,
@@ -733,6 +1237,7 @@ def main():
         ignore_index=None
     )
     results['xbd'] = xbd_results
+    confusion_matrices['xbd'] = xbd_cm
     
     print(f"\n[xBD Test Results]")
     print(f"  IoU (Macro): {xbd_results['iou_macro']:.4f}")
@@ -741,6 +1246,10 @@ def main():
     
     # Save results
     save_test_results(results, output_dir, checkpoint_path, metadata)
+    
+    # Generate test evaluation plots
+    train_metrics = metadata.get('best_scores', {})
+    generate_test_plots(results, confusion_matrices, train_metrics, output_dir)
     
     # Generate visualizations if requested
     if args.save_predictions:
