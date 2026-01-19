@@ -117,8 +117,8 @@ This document provides a comprehensive overview of the current implementation st
 - **Features**:
   - **ResNet50 Encoder** (`EncoderResNet50`): Pre-trained ResNet50 backbone
     - Extracts multi-scale features (c1, c2, c3, c4, c5) for skip connections
-    - Stores original input dimensions (`input_hw`) in features dictionary
-    - Supports ImageNet pre-trained weights
+  - Stores original input dimensions (`input_hw`) in features dictionary
+  - Supports ImageNet pre-trained weights
   - **EfficientNet-B4 Encoder** (`EncoderEfficientNetB4`): Alternative encoder option
     - More parameters (~23M vs ResNet50's ~25M)
     - Higher memory usage but potentially better performance
