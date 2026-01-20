@@ -27,12 +27,12 @@ class SoftDiceLoss(nn.Module):
     valid classes (excluding ignore_index).
     """
     
-    def __init__(self, ignore_index: int = None, smooth: float = 1e-6):
+    def __init__(self, ignore_index: int = None, smooth: float = 1e-4):
         """Initialize SoftDiceLoss.
-        
+
         Args:
             ignore_index: Class index to ignore in loss computation
-            smooth: Smoothing term to avoid division by zero
+            smooth: Smoothing term to avoid division by zero (1e-4 for AMP compatibility)
         """
         super().__init__()
         self.ignore_index = ignore_index
@@ -157,15 +157,15 @@ class FocalLoss(nn.Module):
         # Compute cross-entropy loss per pixel (reduction='none')
         ce_loss = F.cross_entropy(logits, target_for_ce, reduction='none')  # [B, H, W]
 
-        # Clamp ce_loss for numerical stability in exp() computation
-        # exp(-50) ≈ 0, so clamping at 50 prevents underflow while preserving gradients
-        ce_loss_clamped = ce_loss.clamp(max=50.0)
+        # Clamp ce_loss for numerical stability (prevents Inf/NaN with AMP float16)
+        # This must happen BEFORE any use of ce_loss to prevent NaN propagation
+        ce_loss = ce_loss.clamp(max=100.0)
 
         # Get probabilities of true class: pt = exp(-ce)
-        pt = torch.exp(-ce_loss_clamped)  # [B, H, W] - probability of true class
+        # Extra safety clamp for exp() to prevent underflow
+        pt = torch.exp(-ce_loss.clamp(max=50.0))  # [B, H, W] - probability of true class
 
         # Compute focal loss: (1 - pt)^gamma * ce
-        # Use original ce_loss to preserve gradient signal for hard examples
         focal_loss = ((1.0 - pt) ** self.gamma) * ce_loss  # [B, H, W]
         
         # Apply alpha if provided (scalar weight)
@@ -366,10 +366,12 @@ class XBDLoss(nn.Module):
         self.focal_weight = focal_weight
 
         # Initialize loss components
-        self.ce_loss = nn.CrossEntropyLoss()
+        # Label smoothing helps prevent extreme logits and improves numerical stability
+        self.ce_loss = nn.CrossEntropyLoss(label_smoothing=0.1)
 
         if self.use_dice:
-            self.dice_loss = SoftDiceLoss(ignore_index=None)
+            # Use larger smooth value (1e-4) for AMP float16 compatibility
+            self.dice_loss = SoftDiceLoss(ignore_index=None, smooth=1e-4)
 
         if self.use_focal:
             self.focal_loss = FocalLoss(gamma=focal_gamma, alpha=focal_alpha, ignore_index=None)
