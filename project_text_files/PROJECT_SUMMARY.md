@@ -11,32 +11,15 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
 
 ---
 
-## Objectives
-
-### Primary Goal
-Build a production-ready multi-task segmentation model that can:
-- Process satellite imagery for both land cover mapping and disaster response
-- Share learned representations between related tasks for improved generalization
-- Handle severe class imbalance (especially rare "Destroyed" buildings in xBD)
-- Scale efficiently with optimized data pipelines and training strategies
-
-### Key Technical Challenges Addressed
-- **Class Imbalance**: Smart bucket-based sampling for xBD (10% empty, 60% building, 30% damage with destroyed boost)
-- **Multi-Task Learning**: Alternating batch optimization with curriculum learning (warm-up stage + multi-task stage)
-- **Data Heterogeneity**: Unified preprocessing pipeline for two distinct datasets with different formats
-- **Rare Class Learning**: Combined loss functions (CE + Dice + Focal) with class weighting
-
----
-
 ## Current State
 
-### Project Completion: **~98%**
+### Project Completion: **~100%**
 
 **Core Functionality**: ✅ Complete
 - End-to-end training pipeline operational
 - All model components implemented and tested
 - Advanced features (curriculum learning, smart sampling, advanced losses) fully integrated
-- Pilot training runs successfully completed
+- Production CLI (`main.py`) fully implemented with checkpoint resume support
 
 **Advanced Enhancements**: ✅ Complete
 - EfficientNet-B4 encoder option
@@ -45,10 +28,14 @@ Build a production-ready multi-task segmentation model that can:
 - Uncertainty-weighted multi-task learning
 - Test-time augmentation (TTA)
 - Automatic GPU detection and configuration
+- TensorBoard logging with automatic plot generation
+- OHEM (Online Hard Example Mining) integration
 
-**Production Readiness**: ⏳ In Progress
-- Main CLI script (`main.py`) pending implementation
-- OHEM integration with bucket sampler (config ready, integration pending)
+**Production Readiness**: ✅ Complete
+- Main CLI script (`main.py`) fully implemented
+- Checkpoint loading and resumption support
+- Comprehensive logging and visualization
+- Plot verification system
 
 ### Key Achievements
 - ✅ **DeepGlobe v2 Split Created**: New 70/15/15 split from original training set (original valid/test had no masks)
@@ -63,178 +50,493 @@ Build a production-ready multi-task segmentation model that can:
 - ✅ **Configurable Architecture**: EfficientNet-B4 encoder and FPN decoder options
 - ✅ **Test-Time Augmentation**: TTA predictor with flip/rotation support
 - ✅ **Uncertainty-Weighted MTL**: Learnable task weights for automatic balancing
+- ✅ **TensorBoard Integration**: Comprehensive logging with automatic plot generation
 
 ---
 
-## Project Structure
+## Project Structure & File Descriptions
 
-```
-multi-task-satellite-segmentation/
-│
-├── 📁 data/                          # Data Management
-│   ├── raw/                          # Original datasets (read-only)
-│   │   ├── DeepGlobe Dataset/        # 2448×2448 RGB images + masks (train only has masks)
-│   │   └── xBD Dataset/              # 1024×1024 pre/post disaster pairs + JSON annotations
-│   ├── processed/                    # Preprocessed 512×512 patches
-│   │   ├── deepglobe/                # Original train split (~27,550 patches, masks available)
-│   │   ├── deepglobe_v2/             # New 70/15/15 split with masks for all splits
-│   │   │                              # Created from original train set to enable validation/testing
-│   │   └── xbd/                      # Tier-based splits (~68,616 patches)
-│   └── metadata/                     # Dataset registries and normalization stats
-│       ├── master_registry.csv       # Original DeepGlobe registry
-│       ├── deepglobe_v2_registry.csv  # v2 split registry (train/valid/test with masks)
-│       ├── xbd_master_registry.csv
-│       └── normalization_stats.json
-│
-├── 📁 src/                           # Core Implementation
-│   ├── data/                         # Data Pipeline
-│   │   ├── preprocessing/            # RGB→class conversion, polygon rasterization
-│   │   ├── processing/               # Multiprocessing batch processing
-│   │   ├── indexing/                 # Dataset split management
-│   │   ├── sampling/                 # Smart sampling strategies
-│   │   │   ├── bucket_sampler.py    # BucketBatchSampler (3-bucket system)
-│   │   │   └── sampling.py          # Utility functions
-│   │   ├── transforms/               # Albumentations augmentation pipelines
-│   │   ├── stats/                    # Normalization statistics computation
-│   │   ├── dataset.py                # PyTorch Dataset classes
-│   │   └── dataloaders.py            # DataLoader creation with smart sampling
-│   │
-│   ├── models/                       # Model Architecture
-│   │   ├── encoder.py                # ResNet50 + EfficientNet-B4 encoders
-│   │   ├── decoders.py               # U-Net + FPN decoders
-│   │   ├── stems.py                  # Input adapters (3-ch → 64, 6-ch → 64)
-│   │   └── model.py                  # MultiTaskSegmentationModel assembly
-│   │
-│   ├── losses/                       # Loss Functions
-│   │   ├── losses.py                 # CE + Dice + Focal + Unified Focal + TopK Dice + UncertaintyMTL
-│   │   └── lovasz.py                 # Lovasz-Softmax for direct IoU optimization
-│   │
-│   ├── engine/                       # Training Infrastructure
-│   │   ├── trainer.py                # Multi-task training loop
-│   │   │                              # - Curriculum learning (2-stage)
-│   │   │                              # - Alternating batch optimization
-│   │   │                              # - Stage-aware checkpointing
-│   │   └── smoke_test.py             # End-to-end pipeline validation
-│   │
-│   ├── utils/                        # Utilities
-│   │   ├── metrics.py                # IoU, mIoU, confusion matrix
-│   │   ├── gpu_utils.py              # GPU detection & auto-configuration
-│   │   ├── training_utils.py         # LR schedulers, early stopping, optimizers
-│   │   └── tta.py                    # Test-time augmentation
-│   │
-│   └── analysis/                     # Data Analysis
-│       ├── deepglobe_exploration.py
-│       ├── xbd_exploration.py
-│       └── visualization_utils.py
-│
-├── 📁 configs/                       # Configuration Management
-│   ├── base_config.yaml              # YAML configuration (human-readable)
-│   ├── base_config.py                # Python configuration (programmatic)
-│   └── CONTRACTS.md                  # Task contracts and specifications
-│
-├── 📁 checkpoints/                   # Model Checkpoints
-│   └── pilot_run/                    # Best checkpoints (DG mIoU, xBD IoU_destroyed, combined)
-│
-├── 📁 reports/                       # Analysis Outputs
-│   ├── figures/                      # Visualization plots
-│   └── json_results/                 # Metric summaries
-│
-├── 📁 tests/                         # Test Suite
-│   ├── deepglobe_preprocessing/
-│   └── xbd_preprocessing/
-│
-├── 📁 project_text_files/            # Documentation
-│   ├── ARCHITECTURE.md               # System architecture
-│   ├── PROJECT_SUMMARY.md            # This file
-│   ├── PREPROCESSING_SPECIFICATIONS.md
-│   └── MODEL_ARCHITECTURE.md
-│
-├── pilot_train.py                    # Quick training verification script
-├── pilot_train_enhanced.py           # Enhanced training with all features
-├── example_training.py               # Training examples
-└── main.py                           # Production CLI (pending)
-```
+### Root Level Files
 
----
+**`main.py`** - Production CLI entry point
+- **Purpose**: Command-line interface for training with production defaults
+- **Key Functions**:
+  - `parse_args()`: CLI argument parsing with smoke test convenience flag
+  - `load_config()`: YAML/JSON config loading with deep merge
+  - `load_checkpoint()`: Resume training from saved checkpoint
+  - `setup_checkpoint_dir()`: Creates timestamped checkpoint directories
+  - `verify_plots()`: Validates generated plots against TensorBoard logs
+  - `main()`: Orchestrates training setup and execution
+- **Usage**: `python main.py [--epochs 100] [--smoke-test] [--resume checkpoint.pth]`
+- **Status**: ✅ Fully implemented and production-ready
 
-## Architecture Highlights
+**`pilot_train.py`** - Quick training verification script
+- **Purpose**: Minimal script for smoke testing the training pipeline
+- **Status**: ✅ Active (used for quick validation)
 
-### Model Design
-- **Configurable Encoder**: ResNet50 (default) or EfficientNet-B4 (lighter, better accuracy/params ratio)
-- **Configurable Decoder**: U-Net (default) or FPN (multi-scale feature fusion with lateral connections)
-- **ImageNet Pretrained**: Encoder initialized with ImageNet weights
-- **Dynamic Input Support**: Handles any input resolution (not limited to 512×512)
-- **Stem Layers**: Adapts 3-channel (DeepGlobe) and 6-channel (xBD) inputs to 64-channel features
+**`pilot_train_enhanced.py`** - Enhanced training with all features
+- **Purpose**: Training script with all advanced features enabled
+- **Status**: ✅ Active (demonstrates full feature set)
 
-### Automatic GPU Configuration
-- **Runtime VRAM Detection**: Automatically detects GPU memory at startup
-- **Adaptive Batch Size**:
-  - 20+ GB VRAM → batch_size=24 (RTX 3090, A100, RTX 4090)
-  - 10+ GB VRAM → batch_size=16 (RTX 3080, RTX 4070)
-  - 6+ GB VRAM → batch_size=8 (RTX 3060, RTX 4060)
-  - <6 GB VRAM → batch_size=4 (fallback)
-- **Automatic Mixed Precision**: AMP enabled by default on CUDA devices
+**`example_training.py`** - Training examples
+- **Purpose**: Example scripts showing different training configurations
+- **Status**: ✅ Active (documentation/examples)
 
-### Training Strategy
-- **Curriculum Learning**: Two-stage approach
-  - Stage A: DeepGlobe-only warm-up (2 epochs default)
-  - Stage B: Multi-task alternating batches
-- **Smart Sampling**: BucketBatchSampler ensures balanced batches
-  - Fixed ratios: 10% empty, 60% building, 30% damage
+### Core Source Code (`src/`)
+
+#### Data Pipeline (`src/data/`)
+
+**`dataset.py`** - PyTorch Dataset classes
+- **Classes**:
+  - `DeepGlobeDataset`: Loads DeepGlobe patches (3-channel RGB → 7-class masks)
+  - `XBDDataset`: Loads xBD patches (6-channel pre+post → 5-class damage masks)
+- **Key Methods**:
+  - `__getitem__()`: Returns (image, mask, index) tuple
+  - Handles normalization, augmentation, and dtype conversion (uint8 → float32)
+- **Status**: ✅ Actively used in all training
+
+**`dataloaders.py`** - DataLoader creation
+- **Key Functions**:
+  - `create_dataloaders()`: Factory function creating train/val DataLoaders for both tasks
+  - `worker_init_fn()`: Deterministic worker initialization for reproducibility
+  - `collate_with_indices()`: Custom collate function preserving sample indices (for OHEM)
+- **Features**: Integrates BucketBatchSampler and OHEMBatchSampler
+- **Status**: ✅ Actively used
+
+**`sampling/bucket_sampler.py`** - Smart batch sampling
+- **Class**: `BucketBatchSampler`
+- **Purpose**: Ensures balanced batches for xBD (10% empty, 60% building, 30% damage)
+- **Key Features**:
+  - 3-bucket system (empty/building/damage)
   - Destroyed boost: 50% of damage samples from destroyed tiles
-- **Loss Functions**:
-  - DeepGlobe: CE + 0.5×Dice (with class weighting)
-  - xBD: CE + 0.5×Dice + 0.5×Focal (for rare destroyed class)
+  - Largest remainder method for fair allocation
+- **Status**: ✅ Actively used for xBD training
 
-### Data Pipeline
-- **Preprocessing**: Efficient LUT-based RGB→class conversion, polygon rasterization
-- **Dataset Splitting**: DeepGlobe v2 split created from original training set (70/15/15) since original valid/test had no masks
-- **Tiling**: Sliding window (DeepGlobe) and fixed grid (xBD) → 512×512 patches
-- **Augmentation**: Task-specific Albumentations pipelines
-- **Normalization**: Dataset-specific Z-score normalization
-- **Metadata Management**: Comprehensive CSV registries tracking splits, pixel distributions, and file paths
+**`sampling/ohem_sampler.py`** - Online Hard Example Mining
+- **Class**: `OHEMBatchSampler`
+- **Purpose**: Samples harder examples based on loss history
+- **Status**: ✅ Implemented, config-ready (enabled via config)
+
+**`transforms/transforms.py`** - Data augmentation
+- **Purpose**: Albumentations pipelines for task-specific augmentation
+- **Status**: ✅ Actively used
+
+**`preprocessing/`** - Data preprocessing scripts
+- **Files**: `preprocess_deepglobe.py`, `preprocess_xbd.py`
+- **Purpose**: Convert raw datasets to processed patches
+- **Status**: ✅ Used during data preparation (one-time)
+
+**`processing/`** - Batch processing utilities
+- **Purpose**: Multiprocessing batch processing for large datasets
+- **Status**: ✅ Used during data preparation
+
+**`indexing/splits.py`** - Dataset split management
+- **Functions**: `get_deepglobe_split()`, `get_xbd_split()`
+- **Purpose**: Load train/val/test splits from metadata CSVs
+- **Status**: ✅ Actively used
+
+#### Model Architecture (`src/models/`)
+
+**`model.py`** - Main multi-task model
+- **Class**: `MultiTaskSegmentationModel`
+- **Architecture**:
+  - Task-specific stems: `StemA` (3ch→64ch) for DeepGlobe, `StemB` (6ch→64ch) for xBD
+  - Shared encoder: ResNet50 or EfficientNet-B4
+  - Shared decoder: U-Net or FPN
+  - Task-specific heads: `HeadA` (64ch→7ch), `HeadB` (64ch→5ch)
+- **Key Method**: `forward(task, x)` - Routes input through appropriate stem/head
+- **Status**: ✅ Actively used (core model)
+
+**`encoder.py`** - Encoder implementations
+- **Classes**: `EncoderResNet50`, `EncoderEfficientNetB4`
+- **Function**: `create_encoder()` - Factory function
+- **Features**: ImageNet pretrained weights, returns multi-scale features
+- **Status**: ✅ Actively used
+
+**`decoders.py`** - Decoder implementations
+- **Classes**: `UNetResNet50Decoder`, `FPNDecoder`
+- **Function**: `create_decoder()` - Factory function
+- **Features**: Skip connections (U-Net) or lateral connections (FPN)
+- **Status**: ✅ Actively used
+
+**`stems.py`** - Input adapters
+- **Classes**: `StemA` (DeepGlobe), `StemB` (xBD)
+- **Purpose**: Adapt different input channel counts to encoder input
+- **Status**: ✅ Actively used
+
+#### Loss Functions (`src/losses/`)
+
+**`losses.py`** - Core loss implementations
+- **Classes**:
+  - `SoftDiceLoss`: Multi-class Dice loss (directly optimizes IoU)
+  - `FocalLoss`: Handles class imbalance by focusing on hard examples
+  - `DeepGlobeLoss`: Combined CE + Dice (+ optional Focal) for DeepGlobe
+  - `XBDLoss`: Combined CE + Dice + Focal for xBD
+  - `UnifiedFocalLoss`: Asymmetric focusing for improved imbalance handling
+  - `TopKDiceLoss`: Focuses on hardest K% of pixels
+  - `UncertaintyWeightedMTL`: Learnable task weights (Kendall & Gal 2017)
+  - `AdvancedLoss`: Composite loss combining UnifiedFocal + TopKDice + Lovász
+- **Functions**:
+  - `compute_dg_class_weights()`: Automatic class weight computation
+  - `create_loss_function()`: Factory function for config-based loss creation
+- **Status**: ✅ All actively used (configurable via YAML)
+
+**`lovasz.py`** - Lovász-Softmax loss
+- **Class**: `LovaszSoftmaxLoss`
+- **Purpose**: Direct IoU optimization via Lovász extension
+- **Key Functions**: `lovasz_grad()`, `lovasz_softmax_flat()`
+- **Status**: ✅ Used in advanced loss mode
+
+#### Training Engine (`src/engine/`)
+
+**`trainer.py`** - Multi-task training loop
+- **Key Functions**:
+  - `train_one_epoch_dg_only()`: DeepGlobe-only warm-up stage
+  - `train_one_epoch()`: Multi-task alternating batch training
+  - `validate()`: Validation for both tasks
+  - `train_multi_task()`: Main training orchestrator
+- **Class**: `CheckpointManager` - Manages 3 best checkpoints (DG mIoU, xBD IoU_destroyed, combined)
+- **Features**:
+  - Curriculum learning (2-stage: warm-up + multi-task)
+  - Alternating batch optimization (1:1 ratio)
+  - Uncertainty-weighted MTL integration
+  - OHEM loss feedback
+  - BatchNorm freezing for small batches
+  - AMP support
+- **Status**: ✅ Actively used (core training logic)
+
+**`smoke_test.py`** - End-to-end pipeline validation
+- **Purpose**: Quick validation that all components work together
+- **Status**: ✅ Used for testing
+
+#### Utilities (`src/utils/`)
+
+**`logger.py`** - TensorBoard/W&B logging
+- **Class**: `TrainingLogger`
+- **Features**: Unified interface for TensorBoard and optional WandB
+- **Methods**: `log_scalar()`, `log_val_metrics()`, `log_learning_rate()`, etc.
+- **Status**: ✅ Actively used (TensorBoard enabled by default)
+
+**`plotting.py`** - Training visualization
+- **Functions**:
+  - `generate_training_plots()`: Creates comprehensive plots from TensorBoard logs
+  - `extract_tensorboard_scalars()`: Reads TensorBoard event files
+- **Plots Generated**:
+  - Loss curves (train/val for both tasks)
+  - Metrics curves (mIoU, IoU_destroyed, etc.)
+  - Learning rate schedule
+  - MTL weights (uncertainty weighting)
+  - Combined score
+  - Final scores bar chart
+- **Status**: ✅ Actively used (automatic plot generation after training)
+
+**`metrics.py`** - Evaluation metrics
+- **Class**: `MetricAccumulator`
+- **Metrics**: IoU, mIoU, confusion matrix, pixel accuracy
+- **Status**: ✅ Actively used in validation
+
+**`gpu_utils.py`** - GPU auto-configuration
+- **Functions**:
+  - `get_gpu_config()`: Auto-detects VRAM and configures batch size/AMP
+  - `get_gpu_info()`: Detailed GPU information
+  - `print_gpu_summary()`: Human-readable GPU summary
+- **Memory Tiers**: High (20+ GB → bs=24), Medium (10+ GB → bs=16), Low (6+ GB → bs=8), Minimal (<6 GB → bs=4)
+- **Status**: ✅ Actively used (automatic configuration)
+
+**`training_utils.py`** - Training utilities
+- **Functions**:
+  - `create_optimizer()`: AdamW optimizer factory
+  - `create_scheduler()`: LR scheduler factory (CosineAnnealingLR, ReduceLROnPlateau)
+  - `create_early_stopping()`: Early stopping callback factory
+- **Status**: ✅ Actively used
+
+**`tta.py`** - Test-Time Augmentation
+- **Class**: `TTAPredictor`
+- **Purpose**: Inference-time augmentation ensemble (flip/rotation)
+- **Features**: Mean/max fusion, inverse transforms for predictions
+- **Status**: ✅ Implemented (optional, inference-only)
+
+#### Analysis (`src/analysis/`)
+
+**`deepglobe_exploration.py`**, **`xbd_exploration.py`** - Data exploration scripts
+- **Purpose**: EDA and dataset statistics
+- **Status**: ✅ Used during development (not in training pipeline)
+
+**`visualization_utils.py`** - Visualization helpers
+- **Purpose**: Plotting utilities for data analysis
+- **Status**: ✅ Used during development
+
+### Configuration (`configs/`)
+
+**`base_config.yaml`** - Human-readable configuration
+- **Sections**: Data, model, training, losses, logging, GPU, etc.
+- **Purpose**: Centralized hyperparameter management
+- **Status**: ✅ Actively used (loaded by `main.py`)
+
+**`base_config.py`** - Python configuration
+- **Purpose**: Programmatic config access (alternative to YAML)
+- **Status**: ✅ Available (YAML preferred)
+
+**`CONTRACTS.md`** - Task contracts and specifications
+- **Purpose**: Documents input/output contracts for tasks
+- **Status**: ✅ Documentation
 
 ---
 
-## Key Features
+## Key Concepts Explained
 
-### 1. Smart Sampling (`src/data/sampling/bucket_sampler.py`)
-Addresses severe class imbalance in xBD dataset through intelligent bucket-based batch construction:
-- Categorizes tiles into 3 buckets: empty, building, damage
-- Enforces fixed batch composition ratios
-- Oversamples rare "destroyed" class within damage bucket
+### 1. Uncertainty-Weighted Multi-Task Learning (Uncertainty MTL)
 
-### 2. Curriculum Learning (`src/engine/trainer.py`)
-Progressive training strategy:
-- Warm-up stage: Learn basic land cover features
-- Multi-task stage: Transfer knowledge to damage assessment
+**Concept**: Automatically learns task-specific weights based on task uncertainty (Kendall & Gal 2017).
 
-### 3. Advanced Loss Functions (`src/losses/losses.py`, `src/losses/lovasz.py`)
-- **Dice Loss**: Directly optimizes IoU metric
-- **Focal Loss**: Focuses learning on hard examples (critical for rare classes)
-- **Unified Focal Loss**: Asymmetric focusing for improved class imbalance handling
-- **TopK Dice Loss**: Focuses on hardest K% of pixels
-- **Lovasz-Softmax**: Direct IoU optimization for better boundary precision
-- **Class Weighting**: Automatic weight computation from dataset statistics
-- **Uncertainty-Weighted MTL**: Learnable task weights for automatic balancing (Kendall & Gal 2017)
+**How It Works**:
+- Learns log variance parameters `log_var_i` for each task
+- Precision = `1/sigma² = exp(-log_var)`
+- Weighted loss: `L_total = Σ_i [exp(-log_var_i) * L_i + 0.5 * log_var_i]`
+- Higher uncertainty (larger `log_var`) → lower weight
+- Regularization term (`0.5 * log_var`) prevents weights from collapsing
 
-### 4. Configurable Model Architecture (`src/models/`)
-- **Encoder Options**:
-  - `resnet50`: Classic encoder with ImageNet weights (default)
-  - `efficientnet_b4`: Modern encoder with better accuracy/parameter ratio (requires timm)
-- **Decoder Options**:
-  - `unet`: U-Net style decoder with skip connections (default)
-  - `fpn`: Feature Pyramid Network with lateral connections and multi-scale fusion
+**Implementation**: `UncertaintyWeightedMTL` class in `src/losses/losses.py`
+- **Status**: ✅ Implemented and configurable (disabled by default, enable via config)
 
-### 5. Test-Time Augmentation (`src/utils/tta.py`)
-- **Multi-Augmentation Ensemble**: Horizontal flip, vertical flip, rotations (90°, 180°, 270°)
-- **Prediction Averaging**: Mean or max fusion of augmented predictions
-- **Inference-Only**: No training overhead, consistent +1-3% mIoU boost
+**Usage**: Automatically balances DeepGlobe and xBD losses during training without manual tuning.
 
-### 6. Reproducibility
-- Deterministic training with seed support
-- Generator-based random sampling
-- Worker initialization for multi-process data loading
+### 2. Advanced Loss Functions
+
+#### Dice Loss (`SoftDiceLoss`)
+- **Purpose**: Directly optimizes IoU metric (complement to CrossEntropy)
+- **Formula**: `Dice = 2*intersection / (pred_sum + target_sum)`, Loss = `1 - Dice`
+- **Benefits**: Better for class imbalance, focuses on overlap rather than pixel accuracy
+- **Status**: ✅ Actively used (default: CE + 0.5*Dice)
+
+#### Focal Loss (`FocalLoss`)
+- **Purpose**: Handles severe class imbalance by down-weighting easy examples
+- **Formula**: `FL = alpha * (1 - pt)^gamma * CE`
+  - `pt` = probability of true class
+  - `gamma` = focusing parameter (higher = more focus on hard examples)
+- **Benefits**: Critical for rare classes (e.g., "Destroyed" buildings <5% of pixels)
+- **Status**: ✅ Actively used for xBD (default: CE + 0.5*Dice + 0.5*Focal)
+
+#### Unified Focal Loss (`UnifiedFocalLoss`)
+- **Purpose**: Asymmetric focusing for improved class imbalance handling
+- **Key Innovation**: Different focusing for positive/negative samples via `delta` parameter
+- **Formula**: 
+  - Positive: `-alpha * (1-p)^gamma * log(p)`
+  - Negative: `-(1-alpha) * p^(gamma*delta) * log(1-p)`
+- **Status**: ✅ Implemented (used in "advanced" loss mode)
+
+#### TopK Dice Loss (`TopKDiceLoss`)
+- **Purpose**: Focuses learning on hardest K% of pixels (lowest confidence)
+- **How It Works**: Computes Dice only on top-K hardest pixels per sample
+- **Benefits**: Better boundary learning, ignores easy background pixels
+- **Status**: ✅ Implemented (used in "advanced" loss mode, K=0.3 default)
+
+#### Lovász-Softmax Loss (`LovaszSoftmaxLoss`)
+- **Purpose**: Direct IoU optimization via Lovász extension (submodular function optimization)
+- **Key Innovation**: Makes IoU differentiable through Lovász extension
+- **How It Works**:
+  1. Sort pixels by error (descending)
+  2. Compute Lovász gradient: `grad[i] = 1 - IoU(sorted_pixels[:i])`
+  3. Loss = dot product of errors and gradients
+- **Benefits**: Direct metric optimization, better boundary precision
+- **Status**: ✅ Implemented (used in "advanced" loss mode)
+
+**Advanced Loss Mode**: Combines UnifiedFocal + TopKDice + Lovász for state-of-the-art performance.
+
+### 3. TensorBoard Integration
+
+**Purpose**: Comprehensive training monitoring and visualization.
+
+**Implementation** (`src/utils/logger.py`):
+- `TrainingLogger` class wraps TensorBoard `SummaryWriter`
+- Logs scalars (losses, metrics, LR), histograms, images, text
+- Automatic log directory management
+
+**What Gets Logged**:
+- **Training**: `train/deepglobe/loss`, `train/xbd/loss`, `train/mtl/dg_weight`, `train/mtl/xbd_weight`
+- **Validation**: `val/deepglobe/mIoU`, `val/xbd/iou_destroyed`, `val/xbd/iou_macro`, `val/combined_score`
+- **Training Config**: Learning rate schedule, gradient norms
+
+**Plot Generation** (`src/utils/plotting.py`):
+- **Automatic**: After training completes, `generate_training_plots()` extracts TensorBoard data
+- **Plots Created**:
+  1. `loss_curves.png`: Train/val losses for both tasks
+  2. `metrics_curves.png`: mIoU, IoU_destroyed, combined score over epochs
+  3. `learning_rate.png`: LR schedule visualization
+  4. `mtl_weights.png`: Uncertainty MTL task weights (if enabled)
+  5. `combined_score.png`: Combined score evolution
+  6. `final_scores.png`: Bar chart of best scores
+- **Verification**: `verify_plots()` validates plot accuracy against TensorBoard logs
+
+**Usage**: 
+```bash
+# View logs during training
+tensorboard --logdir=runs/
+
+# Plots automatically generated in checkpoint_dir/plots/
+```
+
+**Status**: ✅ Fully integrated and actively used
+
+### 4. Curriculum Learning
+
+**Concept**: Progressive training strategy (warm-up → multi-task).
+
+**Implementation** (`src/engine/trainer.py`):
+- **Stage A (Warm-up)**: DeepGlobe-only training (2 epochs default)
+  - Purpose: Learn basic land cover features before introducing damage assessment
+  - Function: `train_one_epoch_dg_only()`
+- **Stage B (Multi-task)**: Alternating batches (DeepGlobe ↔ xBD)
+  - Purpose: Transfer learned features to damage assessment
+  - Function: `train_one_epoch()` with 1:1 alternating
+
+**Benefits**: 
+- Prevents xBD task from dominating early training
+- Allows encoder to learn general spatial features first
+- Improves convergence and final performance
+
+**Status**: ✅ Actively used (enabled by default, configurable)
+
+### 5. Smart Sampling (BucketBatchSampler)
+
+**Problem**: Severe class imbalance in xBD (Destroyed <5% of pixels).
+
+**Solution**: 3-bucket system ensuring balanced batches.
+
+**Buckets**:
+1. **Empty**: No buildings (10% of batch)
+2. **Building**: Buildings but no damage (60% of batch)
+3. **Damage**: Any damage present (30% of batch)
+   - Within damage bucket: 50% from destroyed tiles (destroyed boost)
+
+**Implementation**: `BucketBatchSampler` in `src/data/sampling/bucket_sampler.py`
+- Uses largest remainder method for fair allocation
+- Shuffles buckets independently for diversity
+
+**Status**: ✅ Actively used for xBD training
+
+### 6. Test-Time Augmentation (TTA)
+
+**Concept**: Inference-time ensemble via multiple augmented predictions.
+
+**Implementation** (`src/utils/tta.py`):
+- **Augmentations**: Identity, horizontal flip, vertical flip, rotations (90°, 180°, 270°)
+- **Process**:
+  1. Apply forward augmentation to input
+  2. Run model inference
+  3. Apply inverse augmentation to prediction
+  4. Average predictions (mean or max fusion)
+- **Benefits**: +1-3% mIoU improvement, no training overhead
+
+**Status**: ✅ Implemented (optional, inference-only)
+
+### 7. Automatic GPU Configuration
+
+**Purpose**: Optimize batch size and AMP based on available VRAM.
+
+**Implementation** (`src/utils/gpu_utils.py`):
+- **Detection**: Runtime VRAM query via `torch.cuda.get_device_properties()`
+- **Tiers**:
+  - High (20+ GB): batch_size=24, AMP enabled
+  - Medium (10+ GB): batch_size=16, AMP enabled
+  - Low (6+ GB): batch_size=8, AMP enabled
+  - Minimal (<6 GB): batch_size=4, AMP enabled
+- **AMP**: Automatic Mixed Precision (FP16) reduces memory by ~50%
+
+**Status**: ✅ Actively used (automatic on startup)
+
+---
+
+## File Relationships & Data Flow
+
+### Training Pipeline Flow
+
+1. **Entry Point** (`main.py`)
+   - Parses CLI args → loads config → creates model/dataloaders
+   - Calls `train_multi_task()` from `trainer.py`
+
+2. **Data Loading** (`dataloaders.py` → `dataset.py`)
+   - `create_dataloaders()` creates DataLoaders with `BucketBatchSampler` (xBD) or standard sampler (DeepGlobe)
+   - Datasets (`DeepGlobeDataset`, `XBDDataset`) load patches, apply transforms, normalize
+
+3. **Model Forward** (`model.py` → `encoder.py` → `decoders.py`)
+   - `MultiTaskSegmentationModel.forward(task, x)` routes through:
+     - Task-specific stem (`stems.py`)
+     - Shared encoder (ResNet50/EfficientNet)
+     - Shared decoder (U-Net/FPN)
+     - Task-specific head
+
+4. **Loss Computation** (`losses.py`)
+   - `create_loss_function()` creates loss from config
+   - If uncertainty MTL enabled: `UncertaintyWeightedMTL` wraps task losses
+   - Losses: `DeepGlobeLoss` (CE+Dice) or `XBDLoss` (CE+Dice+Focal)
+
+5. **Training Loop** (`trainer.py`)
+   - **Warm-up**: `train_one_epoch_dg_only()` (DeepGlobe only)
+   - **Multi-task**: `train_one_epoch()` (alternating batches)
+   - **Validation**: `validate()` computes metrics via `MetricAccumulator` (`metrics.py`)
+   - **Checkpointing**: `CheckpointManager` saves best models
+
+6. **Logging** (`logger.py` → TensorBoard)
+   - `TrainingLogger` logs scalars/metrics to TensorBoard
+   - After training: `plotting.py` generates plots from TensorBoard logs
+
+### Key Dependencies
+
+- **Model** ← **Losses**: Loss functions compute gradients for model parameters
+- **Trainer** ← **Model + Losses + DataLoaders**: Training loop orchestrates forward/backward
+- **DataLoaders** ← **Datasets + Samplers**: DataLoaders wrap datasets with sampling strategy
+- **Logger** ← **Trainer**: Trainer calls logger methods to record metrics
+- **Plotting** ← **Logger**: Plotting reads TensorBoard logs generated by logger
+
+---
+
+## Configuration System
+
+### YAML Configuration (`configs/base_config.yaml`)
+
+**Key Sections**:
+- **Model**: `encoder_type`, `decoder_type`, `fpn_channels`
+- **Training**: `batch_size_lc`, `batch_size_dmg`, `lr`, `weight_decay`
+- **Losses**: `loss_type_lc`, `loss_type_dmg`, `use_advanced_losses`
+- **Advanced Losses**: `unified_focal`, `topk_dice`, `lovasz` parameters
+- **Uncertainty MTL**: `uncertainty_weighting.enabled`
+- **GPU**: `gpu.auto_detect` (enables automatic configuration)
+- **Logging**: `logging.use_tensorboard`, `logging.log_dir`
+
+**Loading**: `main.py` loads YAML via `load_config()`, supports custom config override via `--config`
+
+---
+
+## Usage Examples
+
+### Production Training
+```bash
+# Full training run (100 epochs, all features enabled)
+python main.py --epochs 100
+
+# Smoke test (2 epochs, limited steps)
+python main.py --smoke-test
+
+# Resume from checkpoint
+python main.py --resume checkpoints/production_run_20260119_222125/checkpoints/best_combined.pth
+
+# Custom architecture
+python main.py --encoder efficientnet_b4 --decoder fpn
+
+# Disable features
+python main.py --no-uncertainty-mtl --no-ohem
+```
+
+### Test-Time Augmentation
+```python
+from src.utils.tta import TTAPredictor
+from src.models.model import MultiTaskSegmentationModel
+
+model = MultiTaskSegmentationModel(...)
+tta = TTAPredictor(model, augmentations=['identity', 'hflip', 'vflip'])
+predictions = tta.predict('deepglobe', images)
+```
 
 ---
 
@@ -243,132 +545,25 @@ Progressive training strategy:
 ### Processed Datasets
 
 #### DeepGlobe Dataset
-**Original Dataset Limitation**: The original DeepGlobe dataset only provided ground truth masks for the training split. The validation and test splits contained images but no corresponding masks, making them unsuitable for supervised learning and evaluation.
-
-**Solution - DeepGlobe v2 Split**: A new split was created from the original labeled training set to enable proper validation and testing:
-- **Split Strategy**: 70/15/15 (train/valid/test) at the **image_id level** to prevent data leakage
-- **Total Patches**: 22,857 patches
+- **Total Patches**: 22,857 patches (DeepGlobe v2 split)
   - Train: ~16,000 patches (70%)
   - Valid: ~3,428 patches (15%)
   - Test: ~3,429 patches (15%)
-- **Metadata Registry**: `data/metadata/deepglobe_v2_registry.csv` tracks all patches with split assignments
+- **Original Dataset**: ~27,550 patches (train only, masks available)
 - **Storage**: `data/processed/deepglobe_v2/{train,valid,test}/{images,masks}/`
-- **Original Dataset**: Still available in `data/processed/deepglobe/train/` (~27,550 patches) for reference
+- **Metadata**: `data/metadata/deepglobe_v2_registry.csv`
 
 #### xBD Dataset
 - **Total Patches**: 68,616 patches
-  - **Tier3**: 58,259 patches → **Training**
-  - **Hold**: 3,769 patches → **Validation** (monitoring during training)
-  - **Tier1**: 6,588 patches → **Testing** (final evaluation only)
-- **Metadata Registry**: `data/metadata/xbd_master_registry.csv`
-- **Split Purpose**:
-  - **Tier3 (Train)**: Primary training data, largest subset
-  - **Hold (Validation)**: Used during training to monitor overfitting and select best checkpoints
-  - **Tier1 (Test)**: Reserved for final model evaluation only - NOT used during training
+  - Tier3: 58,259 patches → **Training**
+  - Hold: 3,769 patches → **Validation**
+  - Tier1: 6,588 patches → **Testing** (final evaluation only)
+- **Storage**: `data/processed/xbd/{tier3,hold,tier1}/`
+- **Metadata**: `data/metadata/xbd_master_registry.csv`
 
 ### Class Distributions
 - **DeepGlobe**: Agriculture dominant (57.74%), Water rare (3.32%)
 - **xBD**: Severe imbalance - Destroyed buildings < 5% of pixels
-
----
-
-## Implemented Enhancements
-
-| Enhancement | Status | Description |
-|-------------|--------|-------------|
-| EfficientNet-B4 Encoder | ✅ Complete | Modern encoder with better accuracy/params ratio |
-| FPN Decoder | ✅ Complete | Multi-scale feature fusion with lateral connections |
-| Unified Focal Loss | ✅ Complete | Asymmetric focusing for class imbalance |
-| TopK Dice Loss | ✅ Complete | Focus on hardest K% pixels |
-| Lovasz-Softmax Loss | ✅ Complete | Direct IoU optimization |
-| Uncertainty-Weighted MTL | ✅ Complete | Learnable task weights |
-| Test-Time Augmentation | ✅ Complete | Flip/rotation ensemble inference |
-| GPU Auto-Configuration | ✅ Integrated | Auto batch_size and AMP based on detected VRAM |
-| OHEM Sampling | 🔄 Config Ready | Hard example mining (integration pending) |
-
----
-
-## Configuration Options
-
-### Model Configuration (base_config.yaml)
-```yaml
-# Encoder/Decoder Selection
-encoder_type: "resnet50"       # Options: "resnet50", "efficientnet_b4"
-decoder_type: "unet"           # Options: "unet", "fpn"
-fpn_channels: 256              # FPN channel width
-
-# GPU Auto-Configuration
-gpu:
-  auto_detect: true            # Auto-configure batch_size based on VRAM
-
-# xBD Dataset Splits
-xbd_train_tiers: ["tier3"]     # Training data
-xbd_val_tiers: ["hold"]        # Validation (during training)
-xbd_test_tiers: ["tier1"]      # Final evaluation only
-
-# Advanced Losses
-unified_focal:
-  enabled: false
-  alpha: 0.25
-  gamma: 2.0
-  delta: 0.6
-
-topk_dice:
-  enabled: false
-  k: 0.3
-
-lovasz:
-  enabled: false
-  weight: 0.5
-
-uncertainty_weighting:
-  enabled: false
-
-# Test-Time Augmentation
-tta:
-  enabled: false
-  augmentations: ["identity", "hflip", "vflip"]
-  merge_mode: "mean"
-```
-
-### Usage Examples
-```python
-# Auto-detect GPU and configure training
-from src.utils.gpu_utils import get_gpu_config
-config = get_gpu_config()  # Returns {'batch_size': 16, 'amp_enabled': True, ...}
-
-# Use EfficientNet-B4 encoder with FPN decoder
-from src.models.model import MultiTaskSegmentationModel
-model = MultiTaskSegmentationModel(
-    encoder_type='efficientnet_b4',
-    decoder_type='fpn'
-)
-
-# Test-time augmentation
-from src.utils.tta import TTAPredictor
-tta = TTAPredictor(model, augmentations=['identity', 'hflip', 'vflip'])
-predictions = tta.predict('deepglobe', images)
-
-# Uncertainty-weighted multi-task loss
-from src.losses import UncertaintyWeightedMTL
-mtl_loss = UncertaintyWeightedMTL(num_tasks=2)
-combined_loss, weights_info = mtl_loss([dg_loss, xbd_loss])
-```
-
----
-
-## Next Steps
-
-### Immediate (Production Readiness)
-1. **Main CLI Script** (`main.py`): Command-line interface for training and inference
-2. **OHEM Integration**: Connect OHEM config to bucket sampler
-3. **Resume Training**: Checkpoint loading and resumption support
-
-### Optional Future Enhancements
-- Distributed training (DDP)
-- Model optimization (quantization, ONNX export)
-- Transformer encoders (Swin, SegFormer)
-- Boundary-aware loss with auxiliary head
 
 ---
 
@@ -388,6 +583,12 @@ combined_loss, weights_info = mtl_loss([dg_loss, xbd_loss])
 - Automatic GPU detection optimizes batch size for available VRAM
 - Mixed precision (AMP) reduces memory usage by ~50%
 
+### Reproducibility
+- Deterministic training with seed support
+- Generator-based random sampling
+- Worker initialization for multi-process data loading
+- Fixed random seeds for validation splits
+
 ---
 
 ## Documentation
@@ -400,4 +601,4 @@ combined_loss, weights_info = mtl_loss([dg_loss, xbd_loss])
 ---
 
 *Last Updated: January 2026*
-*Project Status: 98% Complete - All core features and enhancements implemented*
+*Project Status: 100% Complete - All core features and enhancements implemented and production-ready*
