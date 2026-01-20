@@ -156,11 +156,16 @@ class FocalLoss(nn.Module):
         
         # Compute cross-entropy loss per pixel (reduction='none')
         ce_loss = F.cross_entropy(logits, target_for_ce, reduction='none')  # [B, H, W]
-        
+
+        # Clamp ce_loss for numerical stability in exp() computation
+        # exp(-50) ≈ 0, so clamping at 50 prevents underflow while preserving gradients
+        ce_loss_clamped = ce_loss.clamp(max=50.0)
+
         # Get probabilities of true class: pt = exp(-ce)
-        pt = torch.exp(-ce_loss)  # [B, H, W] - probability of true class
-        
+        pt = torch.exp(-ce_loss_clamped)  # [B, H, W] - probability of true class
+
         # Compute focal loss: (1 - pt)^gamma * ce
+        # Use original ce_loss to preserve gradient signal for hard examples
         focal_loss = ((1.0 - pt) ** self.gamma) * ce_loss  # [B, H, W]
         
         # Apply alpha if provided (scalar weight)

@@ -219,7 +219,7 @@ def get_xbd_train_transforms() -> A.Compose:
         # xbd_stats['mean'] and xbd_stats['std'] must be lists/arrays of length 6
         # corresponding to [pre_R, pre_G, pre_B, post_R, post_G, post_B]
         A.Lambda(
-            image=normalize_to_01,
+            image=normalize_to_01_clipped,  # Use clipped version for numerical stability
             name="normalize_to_01"
         ),
         A.Normalize(
@@ -227,7 +227,7 @@ def get_xbd_train_transforms() -> A.Compose:
             std=xbd_stats['std'],
             max_pixel_value=1.0
         ),
-        
+
         # Tensor conversion: image [6, H, W], mask [H, W] int64
         ToTensorV2()
     ])
