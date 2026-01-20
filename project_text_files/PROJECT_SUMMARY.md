@@ -1,5 +1,18 @@
 # Multi-Task Satellite Segmentation Project Summary
 
+## Table of Contents
+1. [Project Overview](#project-overview)
+2. [Current State](#current-state)
+3. [Project Structure & File Descriptions](#project-structure--file-descriptions)
+4. [Key Concepts Explained](#key-concepts-explained)
+5. [File Relationships & Data Flow](#file-relationships--data-flow)
+6. [Configuration System](#configuration-system)
+7. [Usage Examples](#usage-examples)
+8. [Data Statistics](#data-statistics)
+9. [Technical Notes](#technical-notes)
+
+---
+
 ## Project Overview
 
 This project implements a **unified deep learning model** for multi-task satellite image segmentation, simultaneously addressing two critical remote sensing challenges:
@@ -13,7 +26,7 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
 
 ## Current State
 
-### Project Completion: **~100%**
+### Project Completion: **100%**
 
 **Core Functionality**: ✅ Complete
 - End-to-end training pipeline operational
@@ -22,8 +35,8 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
 - Production CLI (`main.py`) fully implemented with checkpoint resume support
 
 **Advanced Enhancements**: ✅ Complete
-- EfficientNet-B4 encoder option
-- FPN decoder option
+- EfficientNet-B4 encoder option (alternative to ResNet50)
+- FPN decoder option (alternative to U-Net)
 - Advanced loss functions (Unified Focal, TopK Dice, Lovasz-Softmax)
 - Uncertainty-weighted multi-task learning
 - Test-time augmentation (TTA)
@@ -36,11 +49,23 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
 - Checkpoint loading and resumption support
 - Comprehensive logging and visualization
 - Plot verification system
+- Early stopping with configurable patience
+- Learning rate scheduling with warmup
 
 ### Key Achievements
+
 - ✅ **DeepGlobe v2 Split Created**: New 70/15/15 split from original training set (original valid/test had no masks)
-- ✅ **22,857+ DeepGlobe patches** processed with train/valid/test splits (all with ground truth masks)
-- ✅ **68,616+ xBD patches** processed across tier1, tier3, and hold splits
+  - **Training**: 16,000 patches (70%) → used for model training
+  - **Validation**: 3,428 patches (15%) → used for monitoring during training
+  - **Testing**: 3,429 patches (15%) → reserved for final evaluation only
+  - **Total**: 22,857 patches with ground truth masks for all splits
+
+- ✅ **xBD Dataset Processing**: 99,316 patches processed across tier-based splits
+  - **Training**: Tier3 split with 57,321 patches → primary training data
+  - **Validation**: Hold split with 8,397 patches → used for monitoring during training
+  - **Testing**: Test split with 8,397 patches → reserved for final evaluation only (NOT used during training)
+  - **Note**: Tier1 (25,191 patches) is excluded from training/validation/testing splits
+
 - ✅ **BucketBatchSampler** implemented for intelligent class-balanced sampling
 - ✅ **Curriculum Learning** with two-stage training (warm-up + multi-task)
 - ✅ **Advanced Loss Functions**: Dice, Focal, Unified Focal, TopK Dice, Lovasz-Softmax
@@ -51,6 +76,8 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
 - ✅ **Test-Time Augmentation**: TTA predictor with flip/rotation support
 - ✅ **Uncertainty-Weighted MTL**: Learnable task weights for automatic balancing
 - ✅ **TensorBoard Integration**: Comprehensive logging with automatic plot generation
+- ✅ **OHEM Integration**: Online Hard Example Mining for improved hard case learning
+- ✅ **Checkpoint System**: Three best checkpoints saved (DG mIoU, xBD IoU_destroyed, combined score)
 
 ---
 
@@ -115,6 +142,11 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
 **`sampling/ohem_sampler.py`** - Online Hard Example Mining
 - **Class**: `OHEMBatchSampler`
 - **Purpose**: Samples harder examples based on loss history
+- **How It Works**:
+  - Tracks loss history per sample
+  - Sampling probability: `P(i) ∝ (loss_i + eps)^temperature`
+  - Higher temperature = stronger preference for hard examples
+  - Warmup period with uniform sampling before OHEM activates
 - **Status**: ✅ Implemented, config-ready (enabled via config)
 
 **`transforms/transforms.py`** - Data augmentation
@@ -127,12 +159,20 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
 - **Status**: ✅ Used during data preparation (one-time)
 
 **`processing/`** - Batch processing utilities
+- **Files**: `process_xbd_dataset.py`, `process_xbd_test_split.py`
 - **Purpose**: Multiprocessing batch processing for large datasets
+  - `process_xbd_dataset.py`: Processes tier3, hold, and tier1 (default tiers)
+  - `process_xbd_test_split.py`: Processes test tier separately and appends to metadata
 - **Status**: ✅ Used during data preparation
 
 **`indexing/splits.py`** - Dataset split management
 - **Functions**: `get_deepglobe_split()`, `get_xbd_split()`
 - **Purpose**: Load train/val/test splits from metadata CSVs
+- **xBD Split Mapping**:
+  - `'train'` → `'tier3'` (57,321 patches)
+  - `'val'` → `'hold'` (8,397 patches)
+  - `'test'` → `'test'` (8,397 patches)
+  - Note: tier1 is excluded from all splits
 - **Status**: ✅ Actively used
 
 #### Model Architecture (`src/models/`)
@@ -195,7 +235,10 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
   - `train_one_epoch()`: Multi-task alternating batch training
   - `validate()`: Validation for both tasks
   - `train_multi_task()`: Main training orchestrator
-- **Class**: `CheckpointManager` - Manages 3 best checkpoints (DG mIoU, xBD IoU_destroyed, combined)
+- **Class**: `CheckpointManager` - Manages 3 best checkpoints:
+  - `best_dg_miou.pth`: Best DeepGlobe mIoU
+  - `best_xbd_destroyed.pth`: Best xBD IoU_destroyed
+  - `best_combined.pth`: Best combined score (0.5×DG_mIoU + 0.5×xBD_macro_IoU)
 - **Features**:
   - Curriculum learning (2-stage: warm-up + multi-task)
   - Alternating batch optimization (1:1 ratio)
@@ -203,6 +246,7 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
   - OHEM loss feedback
   - BatchNorm freezing for small batches
   - AMP support
+  - Early stopping integration
 - **Status**: ✅ Actively used (core training logic)
 
 **`smoke_test.py`** - End-to-end pipeline validation
@@ -222,12 +266,12 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
   - `generate_training_plots()`: Creates comprehensive plots from TensorBoard logs
   - `extract_tensorboard_scalars()`: Reads TensorBoard event files
 - **Plots Generated**:
-  - Loss curves (train/val for both tasks)
-  - Metrics curves (mIoU, IoU_destroyed, etc.)
-  - Learning rate schedule
-  - MTL weights (uncertainty weighting)
-  - Combined score
-  - Final scores bar chart
+  - `loss_curves.png`: Train/val losses for both tasks
+  - `metrics_curves.png`: mIoU, IoU_destroyed, combined score over epochs
+  - `learning_rate.png`: LR schedule visualization
+  - `mtl_weights.png`: Uncertainty MTL task weights (if enabled)
+  - `combined_score.png`: Combined score evolution
+  - `final_scores.png`: Bar chart of best scores
 - **Status**: ✅ Actively used (automatic plot generation after training)
 
 **`metrics.py`** - Evaluation metrics
@@ -240,14 +284,22 @@ The model employs **hard parameter sharing** with a configurable encoder (ResNet
   - `get_gpu_config()`: Auto-detects VRAM and configures batch size/AMP
   - `get_gpu_info()`: Detailed GPU information
   - `print_gpu_summary()`: Human-readable GPU summary
-- **Memory Tiers**: High (20+ GB → bs=24), Medium (10+ GB → bs=16), Low (6+ GB → bs=8), Minimal (<6 GB → bs=4)
+- **Memory Tiers**: 
+  - High (20+ GB): batch_size=24, AMP enabled
+  - Medium (10+ GB): batch_size=16, AMP enabled
+  - Low (6+ GB): batch_size=8, AMP enabled
+  - Minimal (<6 GB): batch_size=4, AMP enabled
 - **Status**: ✅ Actively used (automatic configuration)
 
 **`training_utils.py`** - Training utilities
 - **Functions**:
-  - `create_optimizer()`: AdamW optimizer factory
-  - `create_scheduler()`: LR scheduler factory (CosineAnnealingLR, ReduceLROnPlateau)
+  - `create_optimizer()`: AdamW optimizer factory (supports AdamW, Adam, SGD)
+  - `create_scheduler()`: LR scheduler factory
+    - `CosineAnnealingLR`: Cosine decay schedule
+    - `ReduceLROnPlateau`: Reduce LR on plateau
+    - `WarmupScheduler`: Linear warmup + optional after-scheduler
   - `create_early_stopping()`: Early stopping callback factory
+- **Early Stopping**: Monitors combined score, stops if no improvement for N epochs
 - **Status**: ✅ Actively used
 
 **`tta.py`** - Test-Time Augmentation
@@ -415,7 +467,26 @@ tensorboard --logdir=runs/
 
 **Status**: ✅ Actively used for xBD training
 
-### 6. Test-Time Augmentation (TTA)
+### 6. Online Hard Example Mining (OHEM)
+
+**Concept**: Focuses training on hard examples (samples with high loss) to improve model performance on difficult cases.
+
+**Implementation** (`src/data/sampling/ohem_sampler.py`):
+- **Sampling Probability**: `P(i) ∝ (loss_i + eps)^temperature`
+  - `loss_i`: Most recent loss for sample i
+  - `temperature`: Controls hardness preference (higher = more focus on hard examples)
+  - `eps`: Small constant to avoid zero probability
+- **Warmup Period**: Uniform sampling for initial batches before OHEM activates
+- **Loss Tracking**: Maintains loss history per sample, updates after each batch
+
+**Benefits**: 
+- Improves learning on difficult cases
+- Better generalization to challenging scenarios
+- Particularly useful for rare classes (e.g., destroyed buildings)
+
+**Status**: ✅ Implemented (configurable, enabled via config)
+
+### 7. Test-Time Augmentation (TTA)
 
 **Concept**: Inference-time ensemble via multiple augmented predictions.
 
@@ -430,7 +501,7 @@ tensorboard --logdir=runs/
 
 **Status**: ✅ Implemented (optional, inference-only)
 
-### 7. Automatic GPU Configuration
+### 8. Automatic GPU Configuration
 
 **Purpose**: Optimize batch size and AMP based on available VRAM.
 
@@ -444,6 +515,20 @@ tensorboard --logdir=runs/
 - **AMP**: Automatic Mixed Precision (FP16) reduces memory by ~50%
 
 **Status**: ✅ Actively used (automatic on startup)
+
+### 9. Checkpoint System
+
+**Purpose**: Save best models based on different metrics for flexible evaluation.
+
+**Implementation** (`src/engine/trainer.py`):
+- **CheckpointManager** saves 3 separate checkpoints:
+  1. `best_dg_miou.pth`: Best DeepGlobe mIoU (land cover performance)
+  2. `best_xbd_destroyed.pth`: Best xBD IoU_destroyed (rare class performance)
+  3. `best_combined.pth`: Best combined score (0.5×DG_mIoU + 0.5×xBD_macro_IoU)
+- **Checkpoint Contents**: Model state, optimizer state, epoch, best scores, validation metrics
+- **Resume Support**: Full training state can be restored for continued training
+
+**Status**: ✅ Actively used (automatic checkpoint saving)
 
 ---
 
@@ -476,6 +561,7 @@ tensorboard --logdir=runs/
    - **Multi-task**: `train_one_epoch()` (alternating batches)
    - **Validation**: `validate()` computes metrics via `MetricAccumulator` (`metrics.py`)
    - **Checkpointing**: `CheckpointManager` saves best models
+   - **Early Stopping**: Monitors combined score, stops if no improvement
 
 6. **Logging** (`logger.py` → TensorBoard)
    - `TrainingLogger` logs scalars/metrics to TensorBoard
@@ -501,6 +587,9 @@ tensorboard --logdir=runs/
 - **Losses**: `loss_type_lc`, `loss_type_dmg`, `use_advanced_losses`
 - **Advanced Losses**: `unified_focal`, `topk_dice`, `lovasz` parameters
 - **Uncertainty MTL**: `uncertainty_weighting.enabled`
+- **OHEM**: `ohem.enabled`, `ohem.temperature`, `ohem.warmup_batches`
+- **Early Stopping**: `early_stopping.enabled`, `early_stopping.patience`, `early_stopping.metric`
+- **LR Scheduler**: `lr_scheduler.type`, `lr_scheduler.warmup_epochs`
 - **GPU**: `gpu.auto_detect` (enables automatic configuration)
 - **Logging**: `logging.use_tensorboard`, `logging.log_dir`
 
@@ -525,7 +614,10 @@ python main.py --resume checkpoints/production_run_20260119_222125/checkpoints/b
 python main.py --encoder efficientnet_b4 --decoder fpn
 
 # Disable features
-python main.py --no-uncertainty-mtl --no-ohem
+python main.py --no-uncertainty-mtl --no-ohem --no-early-stopping
+
+# Custom epochs and warmup
+python main.py --epochs 50 --warmup-epochs 3
 ```
 
 ### Test-Time Augmentation
@@ -534,8 +626,25 @@ from src.utils.tta import TTAPredictor
 from src.models.model import MultiTaskSegmentationModel
 
 model = MultiTaskSegmentationModel(...)
-tta = TTAPredictor(model, augmentations=['identity', 'hflip', 'vflip'])
+model.load_state_dict(torch.load('checkpoint.pth'))
+tta = TTAPredictor(model, augmentations=['identity', 'hflip', 'vflip', 'rot90'])
 predictions = tta.predict('deepglobe', images)
+```
+
+### Loading Checkpoints
+```python
+import torch
+from src.models.model import MultiTaskSegmentationModel
+
+# Load model
+model = MultiTaskSegmentationModel(encoder_type='resnet50', decoder_type='unet')
+checkpoint = torch.load('checkpoints/best_combined.pth')
+model.load_state_dict(checkpoint['model_state_dict'])
+
+# Access best scores
+best_scores = checkpoint['best_scores']
+print(f"Best DG mIoU: {best_scores['dg_mIoU']:.4f}")
+print(f"Best xBD IoU_destroyed: {best_scores['xbd_iou_destroyed']:.4f}")
 ```
 
 ---
@@ -554,12 +663,17 @@ predictions = tta.predict('deepglobe', images)
 - **Metadata**: `data/metadata/deepglobe_v2_registry.csv`
 
 #### xBD Dataset
-- **Total Patches**: 68,616 patches
-  - Tier3: 58,259 patches → **Training**
-  - Hold: 3,769 patches → **Validation**
-  - Tier1: 6,588 patches → **Testing** (final evaluation only)
-- **Storage**: `data/processed/xbd/{tier3,hold,tier1}/`
+- **Total Patches**: 99,316 patches processed
+  - **Tier3**: 57,321 patches → **Training** (used in training pipeline)
+  - **Hold**: 8,397 patches → **Validation** (used for monitoring during training)
+  - **Test**: 8,397 patches → **Testing** (reserved for final evaluation only, NOT used during training)
+  - **Tier1**: 25,191 patches → **Excluded** (not used in training/validation/testing splits)
+- **Storage**: `data/processed/xbd/{tier3,hold,test}/`
 - **Metadata**: `data/metadata/xbd_master_registry.csv`
+- **Split Mapping** (`src/data/indexing/splits.py`):
+  - `'train'` → `'tier3'`
+  - `'val'` → `'hold'`
+  - `'test'` → `'test'`
 
 ### Class Distributions
 - **DeepGlobe**: Agriculture dominant (57.74%), Water rare (3.32%)
@@ -588,6 +702,14 @@ predictions = tta.predict('deepglobe', images)
 - Generator-based random sampling
 - Worker initialization for multi-process data loading
 - Fixed random seeds for validation splits
+
+### Training Features
+- **Curriculum Learning**: Two-stage training (warm-up + multi-task)
+- **Alternating Batches**: 1:1 ratio between DeepGlobe and xBD batches
+- **Gradient Clipping**: Prevents gradient explosion (configurable max_norm)
+- **Learning Rate Scheduling**: Cosine annealing or reduce-on-plateau with optional warmup
+- **Early Stopping**: Monitors combined score, stops if no improvement for N epochs
+- **Checkpoint Management**: Saves 3 best checkpoints based on different metrics
 
 ---
 
