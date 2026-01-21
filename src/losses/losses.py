@@ -480,9 +480,10 @@ class UnifiedFocalLoss(nn.Module):
         # Negative focal weight (asymmetric)
         negative_weight = probs ** (self.gamma * self.delta)  # [B, C, H, W]
 
-        # Compute log probabilities (clamped for numerical stability)
-        log_probs = torch.log(probs.clamp(min=1e-7))
-        log_1_minus_probs = torch.log((1.0 - probs).clamp(min=1e-7))
+        # Compute log probabilities (clamped for numerical stability with AMP float16)
+        # Using 1e-4 instead of 1e-7 to prevent extreme log values that cause gradient overflow
+        log_probs = torch.log(probs.clamp(min=1e-4))
+        log_1_minus_probs = torch.log((1.0 - probs).clamp(min=1e-4))
 
         # Compute loss per pixel per class
         # Positive: -alpha * (1-p)^gamma * log(p)
@@ -527,7 +528,7 @@ class TopKDiceLoss(nn.Module):
         self,
         k: float = 0.3,
         ignore_index: Optional[int] = None,
-        smooth: float = 1e-6
+        smooth: float = 1e-4  # 1e-4 for AMP float16 compatibility
     ):
         super().__init__()
         if not 0.0 < k <= 1.0:
@@ -678,25 +679,29 @@ class UncertaintyWeightedMTL(nn.Module):
         weights_info = {}
 
         for i, (loss, log_var) in enumerate(zip(losses, self.log_vars)):
+            # Clamp log_var to prevent exp() overflow/underflow with AMP float16
+            # Range [-10, 10] gives precision in [exp(-10), exp(10)] ≈ [4.5e-5, 22026]
+            log_var_clamped = log_var.clamp(min=-10.0, max=10.0)
+
             # Precision = 1 / sigma^2 = exp(-log_var)
-            precision = torch.exp(-log_var)
+            precision = torch.exp(-log_var_clamped)
 
             # Weighted loss + regularization
             # L_i = precision * loss + 0.5 * log_var
-            weighted_loss = precision * loss + 0.5 * log_var
+            weighted_loss = precision * loss + 0.5 * log_var_clamped
             combined_loss = combined_loss + weighted_loss
 
-            # Log for monitoring
+            # Log for monitoring (use clamped values for safety)
             weights_info[f'task_{i}_precision'] = precision.item()
-            weights_info[f'task_{i}_log_var'] = log_var.item()
-            weights_info[f'task_{i}_sigma'] = torch.exp(0.5 * log_var).item()
+            weights_info[f'task_{i}_log_var'] = log_var_clamped.item()
+            weights_info[f'task_{i}_sigma'] = torch.exp(0.5 * log_var_clamped).item()
 
         return combined_loss, weights_info
 
     def get_task_weights(self) -> List[float]:
         """Get current task weights (precisions)."""
         with torch.no_grad():
-            return [torch.exp(-lv).item() for lv in self.log_vars]
+            return [torch.exp(-lv.clamp(min=-10.0, max=10.0)).item() for lv in self.log_vars]
 
 
 class AdvancedLoss(nn.Module):

@@ -46,7 +46,8 @@ def lovasz_grad(gt_sorted: torch.Tensor) -> torch.Tensor:
     intersection = gts - gt_sorted.float().cumsum(0)
     union = gts + (1 - gt_sorted).float().cumsum(0)
 
-    jaccard = 1.0 - intersection / union
+    # Add epsilon to prevent division by zero when union = 0 (all background)
+    jaccard = 1.0 - intersection / (union + 1e-6)
 
     if p > 1:
         # Compute difference: grad[i] = jaccard[i] - jaccard[i-1]
