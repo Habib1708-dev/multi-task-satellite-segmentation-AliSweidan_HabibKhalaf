@@ -305,8 +305,9 @@ class DeepGlobeLoss(nn.Module):
         
         # Initialize loss components (CE will use functional API with weight parameter)
         if self.use_dice:
-            self.dice_loss = SoftDiceLoss(ignore_index=6)
-        
+            # Use larger smooth value (1e-4) for AMP float16 compatibility
+            self.dice_loss = SoftDiceLoss(ignore_index=6, smooth=1e-4)
+
         if self.use_focal:
             self.focal_loss = FocalLoss(gamma=focal_gamma, alpha=focal_alpha, ignore_index=6)
     
@@ -323,6 +324,8 @@ class DeepGlobeLoss(nn.Module):
         # Use functional cross-entropy with weight parameter (device-safe via registered buffer)
         # self.ce_weight is a registered buffer, so it automatically moves with model.to(device)
         ce_loss = F.cross_entropy(logits, target, weight=self.ce_weight, ignore_index=6)
+        # Clamp CE loss to prevent Inf/NaN with AMP float16
+        ce_loss = ce_loss.clamp(max=100.0)
         loss = ce_loss
         
         if self.use_dice:
