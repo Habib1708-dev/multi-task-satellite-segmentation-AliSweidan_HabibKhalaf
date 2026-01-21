@@ -189,10 +189,15 @@ This document provides a comprehensive overview of the current implementation st
     - Optional xBD validation during warm-up
     - Stage-aware checkpoint saving
   - **BatchNorm Freezing**: `freeze_batchnorm()` function for small batch size stability
-  - `CheckpointManager`: Saves 3 best checkpoints:
-    - Best DeepGlobe val mIoU
-    - Best xBD val IoU_destroyed
-    - Best combined score (0.5×DG_mIoU + 0.5×xBD_macro_IoU)
+  - **Checkpoint Management** (Enhanced):
+    - `CheckpointManager`: Single checkpoint mode (NEW DEFAULT)
+      - Saves only `latest.pth` that overwrites on each validation
+      - No more multiple best checkpoint files
+    - `StepCheckpointManager`: Step-level checkpointing for power outage recovery
+      - Saves checkpoint every N steps (configurable, default: 50)
+      - Contains all state for mid-epoch resumption (model, optimizer, scheduler, scaler, random states)
+      - Automatically deleted after epoch completes successfully
+      - Enabled via `--step-checkpoint` flag
   - Reproducible training with seed support
   - Handles loader exhaustion cleanly (cycle iterators)
   - Separate logging for each task's losses and metrics
@@ -719,9 +724,56 @@ Based on performance testing:
 
 ---
 
-## Recent Updates (January 2025)
+## Recent Updates (January 2026)
 
-### Major Additions (Latest)
+### Latest Update: Checkpoint Management Enhancements
+
+**Single Checkpoint Mode (NEW DEFAULT)**:
+- Replaced the 3-best-checkpoint system with single checkpoint mode
+- Now saves only `latest.pth` that overwrites on each validation
+- Removed `best_dg_miou.pth`, `best_xbd_destroyed.pth`, `best_combined.pth`
+- Simpler, cleaner checkpoint management
+
+**Step-Level Checkpointing for Power Outage Recovery**:
+- New `StepCheckpointManager` class for mid-epoch recovery
+- Saves checkpoint every N steps (default: 50, configurable via `--step-checkpoint-interval`)
+- Step checkpoint includes all state needed for exact resumption:
+  - Model, optimizer, scheduler, GradScaler states
+  - Epoch, step-in-epoch, global step tracking
+  - Random states (torch, numpy, python) for reproducibility
+  - DataLoader position tracking
+- Step checkpoint automatically deleted after epoch completes successfully
+- Enabled via `--step-checkpoint` CLI flag
+
+**New CLI Arguments** (`main.py`):
+```bash
+--step-checkpoint              # Enable step-level checkpointing
+--step-checkpoint-interval N   # Save every N steps (default: 50)
+```
+
+**Usage Examples**:
+```bash
+# Normal training (single checkpoint mode is now default)
+python main.py --epochs 100
+# Only latest.pth exists, overwrites on each validation
+
+# With step checkpointing for power outage recovery
+python main.py --epochs 100 --step-checkpoint --step-checkpoint-interval 50
+
+# Resume from step checkpoint (automatic if file exists)
+python main.py --epochs 100 --step-checkpoint
+# If step_checkpoint.pth exists, training resumes mid-epoch
+```
+
+**Files Modified**:
+- `main.py`: Added CLI arguments, `load_step_checkpoint()` function, training entry updates
+- `src/engine/trainer.py`: `CheckpointManager` simplified, `StepCheckpointManager` added, training loops updated
+
+---
+
+## Previous Updates (January 2025)
+
+### Major Additions
 
 1. **Enhanced Training Script** (`pilot_train_enhanced.py`): Production-ready training script with:
    - Automatic GPU detection and configuration
@@ -838,9 +890,12 @@ Based on performance testing:
    - **Status**: Simple code change
 
 4. **Resume from Checkpoint**:
-   - Add checkpoint loading to `pilot_train_enhanced.py`
-   - Resume training state (optimizer, scheduler, epoch)
-   - **Status**: Trainer supports it, script integration needed
+   - ~~Add checkpoint loading to `pilot_train_enhanced.py`~~
+   - ~~Resume training state (optimizer, scheduler, epoch)~~
+   - **Status**: ✅ COMPLETED (January 2026)
+   - Implemented in `main.py` with `--resume` flag for epoch-level resumption
+   - Implemented step-level checkpointing with `--step-checkpoint` for power outage recovery
+   - Mid-epoch resumption supported with automatic step checkpoint detection
 
 ### Phase 3: Optional Enhancements (Low Priority)
 5. **Distributed Training**:
@@ -881,10 +936,13 @@ The Multi-Task Satellite Segmentation project is **production-ready** with a com
 - ✅ Production training features (AMP, scheduling, early stopping)
 - ✅ Comprehensive logging and visualization
 - ✅ Performance optimized (11x speedup with ResNet50 + U-Net)
+- ✅ **NEW**: Single checkpoint mode (only `latest.pth`, overwrites on each save)
+- ✅ **NEW**: Step-level checkpointing for power outage recovery
 
 **Remaining Work**:
 - Cloud training integration (GCS streaming) for 163GB dataset
-- Optional enhancements (plot versioning, resume from checkpoint)
+- Optional enhancements (plot versioning)
 - Future optimizations (distributed training, model quantization)
 
 **Ready for**: Full-scale production training runs (20+ epochs) on cloud GPUs (RunPod A100, Colab Pro+).
+- Power outage resilience with step-level checkpointing (`--step-checkpoint`)

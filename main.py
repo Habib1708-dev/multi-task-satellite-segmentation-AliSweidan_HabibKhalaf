@@ -133,7 +133,18 @@ def parse_args():
         default="checkpoints",
         help="Base directory for checkpoints (default: checkpoints)"
     )
-    
+    parser.add_argument(
+        "--step-checkpoint",
+        action="store_true",
+        help="Enable step-level checkpointing for power outage recovery"
+    )
+    parser.add_argument(
+        "--step-checkpoint-interval",
+        type=int,
+        default=50,
+        help="Save step checkpoint every N steps (default: 50). Only used with --step-checkpoint"
+    )
+
     # Config override
     parser.add_argument(
         "--config",
@@ -317,6 +328,83 @@ def load_checkpoint(
     print(f"    Combined score: {best_scores.get('combined', -1.0):.4f}")
     
     return start_epoch, best_scores
+
+
+def load_step_checkpoint(
+    checkpoint_path: Path,
+    model: MultiTaskSegmentationModel,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Optional[Any] = None,
+    scaler: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Load step-level checkpoint for mid-epoch resumption.
+
+    Args:
+        checkpoint_path: Path to step checkpoint file
+        model: Model to load state into
+        optimizer: Optimizer to load state into
+        scheduler: Optional scheduler to load state into
+        scaler: Optional GradScaler to load state into
+
+    Returns:
+        Dict with resumption info (epoch, step_in_epoch, global_step, best_scores, is_warmup)
+    """
+    import random
+    import numpy as np
+
+    print(f"\nLoading step checkpoint: {checkpoint_path}")
+
+    checkpoint = torch.load(checkpoint_path, map_location='cpu')
+
+    # Verify it's a step checkpoint
+    if not checkpoint.get('is_step_checkpoint', False):
+        raise ValueError(f"Checkpoint is not a step checkpoint: {checkpoint_path}")
+
+    # Load model state
+    model.load_state_dict(checkpoint['model_state_dict'])
+    print("  Model state loaded")
+
+    # Load optimizer state
+    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+    print("  Optimizer state loaded")
+
+    # Load scheduler state
+    if scheduler is not None and checkpoint.get('scheduler_state_dict') is not None:
+        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        print("  Scheduler state loaded")
+
+    # Load scaler state (AMP)
+    if scaler is not None and checkpoint.get('scaler_state_dict') is not None:
+        scaler.load_state_dict(checkpoint['scaler_state_dict'])
+        print("  GradScaler state loaded")
+
+    # Restore random states for reproducibility
+    random_states = checkpoint.get('random_states', {})
+    if random_states:
+        if 'torch_rng_state' in random_states:
+            torch.set_rng_state(random_states['torch_rng_state'])
+        if 'torch_cuda_rng_state' in random_states and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(random_states['torch_cuda_rng_state'])
+        if 'numpy_rng_state' in random_states:
+            np.random.set_state(random_states['numpy_rng_state'])
+        if 'python_rng_state' in random_states:
+            random.setstate(random_states['python_rng_state'])
+        print("  Random states restored")
+
+    print(f"  Resuming from epoch {checkpoint['epoch']}, step {checkpoint['step_in_epoch'] + 1}")
+    print(f"  Global step: {checkpoint['global_step']}")
+    print(f"  Is warmup: {checkpoint['is_warmup']}")
+
+    return {
+        'epoch': checkpoint['epoch'],
+        'step_in_epoch': checkpoint['step_in_epoch'],
+        'global_step': checkpoint['global_step'],
+        'best_scores': checkpoint['best_scores'],
+        'is_warmup': checkpoint['is_warmup'],
+        'dg_iter_count': checkpoint.get('dg_iter_count', 0),
+        'xbd_iter_count': checkpoint.get('xbd_iter_count', 0),
+    }
 
 
 def save_config(config: Dict[str, Any], args: argparse.Namespace, checkpoint_dir: Path):
@@ -678,6 +766,13 @@ def main():
     config["lr_scheduler"]["cosine_T_max"] = args.epochs
     scheduler = create_scheduler(optimizer, config, args.epochs)
     
+    # Create GradScaler for AMP (needed before loading checkpoint)
+    scaler = None
+    amp_config = config.get("amp", {})
+    use_amp = amp_config.get("enabled", True)
+    if use_amp:
+        scaler = torch.amp.GradScaler('cuda')
+
     # Load checkpoint if resuming
     start_epoch = 0
     best_scores = {
@@ -685,7 +780,25 @@ def main():
         'xbd_iou_destroyed': -1.0,
         'combined': -1.0
     }
-    if args.resume:
+    resume_step_state = None  # For mid-epoch resumption
+
+    # Check for step checkpoint first (for power outage recovery)
+    if args.step_checkpoint:
+        step_checkpoint_path = checkpoint_dir / "checkpoints" / "step_checkpoint.pth"
+        if step_checkpoint_path.exists():
+            print(f"\n[Step Checkpoint Recovery] Found step checkpoint: {step_checkpoint_path}")
+            resume_step_state = load_step_checkpoint(
+                step_checkpoint_path,
+                model,
+                optimizer,
+                scheduler,
+                scaler
+            )
+            # Don't also load from --resume if we have step checkpoint
+            print("  Will resume from step checkpoint (ignoring --resume if provided)")
+
+    # Load from regular checkpoint if resuming (and no step checkpoint found)
+    if args.resume and resume_step_state is None:
         start_epoch, best_scores = load_checkpoint(
             Path(args.resume),
             model,
@@ -759,6 +872,9 @@ def main():
             max_val_steps=args.max_val_steps,
             config=config,
             uncertainty_mtl=uncertainty_mtl,
+            step_checkpoint_enabled=args.step_checkpoint,
+            step_checkpoint_interval=args.step_checkpoint_interval,
+            resume_step_state=resume_step_state,
         )
         
         # Final memory check

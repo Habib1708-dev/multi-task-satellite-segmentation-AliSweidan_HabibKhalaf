@@ -62,7 +62,14 @@ def train_one_epoch_dg_only(
     device: torch.device,
     max_steps: Optional[int] = None,
     max_grad_norm: Optional[float] = None,
-    scaler: Optional[Any] = None
+    scaler: Optional[Any] = None,
+    # Step checkpoint parameters
+    step_checkpoint_manager: Optional['StepCheckpointManager'] = None,
+    epoch: int = 0,
+    start_step: int = 0,
+    global_step_offset: int = 0,
+    best_scores: Optional[Dict[str, float]] = None,
+    scheduler: Optional[Any] = None,
 ) -> Dict[str, float]:
     """Train for one epoch with DeepGlobe-only batches (warm-up stage).
 
@@ -75,26 +82,48 @@ def train_one_epoch_dg_only(
         max_steps: Maximum number of training steps. If None, uses len(dg_train)
         max_grad_norm: Maximum gradient norm for clipping (None to disable)
         scaler: GradScaler for AMP (None to disable)
+        step_checkpoint_manager: Optional manager for step-level checkpointing
+        epoch: Current epoch number (for step checkpoint)
+        start_step: Step to start from (for mid-epoch resumption)
+        global_step_offset: Offset for global step calculation
+        best_scores: Best scores dict (for step checkpoint)
+        scheduler: Learning rate scheduler (for step checkpoint)
 
     Returns:
-        Dictionary with training losses
+        Dictionary with training losses and step count
     """
     model.train()
     bn_count = freeze_batchnorm(model)  # Freeze BN for small batch sizes
-    
+
     # Set default epoch length if not provided
     if max_steps is None:
         max_steps = len(dg_train)
-    
+
     dg_iter = iter(dg_train)
+    dg_iter_count = 0
     dg_losses = []
-    
+
+    # Skip batches if resuming mid-epoch
+    if start_step > 0:
+        print(f"  [Resuming] Skipping first {start_step} batches...")
+        for _ in range(start_step):
+            try:
+                next(dg_iter)
+                dg_iter_count += 1
+            except StopIteration:
+                dg_iter = iter(dg_train)
+                next(dg_iter)
+                dg_iter_count += 1
+
+    # Calculate remaining steps
+    remaining_steps = max_steps - start_step
+
     # Progress bar for training steps
-    pbar = tqdm(range(max_steps), desc="Training (DG-only)", unit="step", ncols=100)
-    
+    pbar = tqdm(range(remaining_steps), desc="Training (DG-only)", unit="step", ncols=100)
+
     # Check if OHEM is enabled
     dg_ohem = getattr(dg_train, 'ohem_sampler', None)
-    
+
     # Initialize GPU memory tracking
     total_memory = None
     if torch.cuda.is_available():
@@ -102,8 +131,10 @@ def train_one_epoch_dg_only(
         initial_memory = torch.cuda.memory_allocated() / 1024**3
         total_memory = torch.cuda.get_device_properties(0).total_memory / 1024**3
         print(f"  [GPU Memory] Initial: {initial_memory:.2f}GB / {total_memory:.2f}GB")
-    
+
     for step in pbar:
+        # Actual step in epoch (accounting for resumption)
+        actual_step = start_step + step
         step_start = time.time()
         
         # 1. Data Loading
@@ -113,6 +144,7 @@ def train_one_epoch_dg_only(
         except StopIteration:
             dg_iter = iter(dg_train)
             batch_data = next(dg_iter)
+        dg_iter_count += 1
         data_time = time.time() - data_start
         
         # Handle both (images, masks) and (images, masks, indices) formats
@@ -181,11 +213,28 @@ def train_one_epoch_dg_only(
         if dg_ohem is not None and indices is not None:
             dg_ohem.update_losses(indices, [loss.item()])
         ohem_time = time.time() - ohem_start
-        
+
+        # 6. Step Checkpoint (after optimizer step)
+        if step_checkpoint_manager is not None and step_checkpoint_manager.should_save(actual_step):
+            current_global_step = global_step_offset + actual_step + 1
+            step_checkpoint_manager.save_step_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                epoch=epoch,
+                step_in_epoch=actual_step,
+                global_step=current_global_step,
+                best_scores=best_scores or {},
+                is_warmup=True,
+                dg_iter_count=dg_iter_count,
+                xbd_iter_count=0,
+            )
+
         total_time = time.time() - step_start
-        
+
         # Print detailed breakdown for every step
-        print(f"\n  [Timing Breakdown] Step {step}:")
+        print(f"\n  [Timing Breakdown] Step {actual_step}:")
         print(f"    Total: {total_time:.2f}s")
         print(f"    - Data Loading: {data_time:.2f}s ({data_time/total_time*100:.1f}%)")
         print(f"    - Data Transfer: {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%)")
@@ -200,7 +249,7 @@ def train_one_epoch_dg_only(
             utilization_pct = (allocated / total_memory * 100) if total_memory > 0 else 0
             print(f"  [GPU Memory] Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, "
                   f"Peak: {peak_allocated:.2f}GB ({utilization_pct:.1f}% utilization)")
-        
+
         # Update progress bar with current loss
         avg_dg_loss = sum(dg_losses) / len(dg_losses)
         pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}'})
@@ -208,7 +257,7 @@ def train_one_epoch_dg_only(
     pbar.close()
     return {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
-        'steps': max_steps,
+        'steps': remaining_steps,  # Steps actually executed in this call
         'bn_frozen_count': bn_count
     }
 
@@ -224,7 +273,14 @@ def train_one_epoch(
     max_steps: Optional[int] = None,
     max_grad_norm: Optional[float] = None,
     scaler: Optional[Any] = None,
-    uncertainty_mtl: Optional[Any] = None
+    uncertainty_mtl: Optional[Any] = None,
+    # Step checkpoint parameters
+    step_checkpoint_manager: Optional['StepCheckpointManager'] = None,
+    epoch: int = 0,
+    start_step: int = 0,
+    global_step_offset: int = 0,
+    best_scores: Optional[Dict[str, float]] = None,
+    scheduler: Optional[Any] = None,
 ) -> Dict[str, float]:
     """Train for one epoch with alternating batches.
 
@@ -241,9 +297,15 @@ def train_one_epoch(
         max_grad_norm: Maximum gradient norm for clipping (None to disable)
         scaler: GradScaler for AMP (None to disable)
         uncertainty_mtl: Uncertainty-weighted MTL module (None to disable)
+        step_checkpoint_manager: Optional manager for step-level checkpointing
+        epoch: Current epoch number (for step checkpoint)
+        start_step: Step to start from (for mid-epoch resumption)
+        global_step_offset: Offset for global step calculation
+        best_scores: Best scores dict (for step checkpoint)
+        scheduler: Learning rate scheduler (for step checkpoint)
 
     Returns:
-        Dictionary with training losses
+        Dictionary with training losses and step count
     """
     model.train()
     bn_count = freeze_batchnorm(model)  # Freeze BN for small batch sizes
@@ -254,34 +316,65 @@ def train_one_epoch(
 
     dg_iter = iter(dg_train)
     xbd_iter = iter(xbd_train)
+    dg_iter_count = 0
+    xbd_iter_count = 0
 
     dg_losses = []
     xbd_losses = []
     mtl_weights_info = {}  # Track uncertainty MTL weights
-    
+
     # Check if OHEM is enabled
     dg_ohem = getattr(dg_train, 'ohem_sampler', None)
     xbd_ohem = getattr(xbd_train, 'ohem_sampler', None)
 
+    # Skip batches if resuming mid-epoch
+    if start_step > 0:
+        print(f"  [Resuming] Skipping first {start_step} batches...")
+        for i in range(start_step):
+            if i % 2 == 0:
+                # Skip DG batch
+                try:
+                    next(dg_iter)
+                    dg_iter_count += 1
+                except StopIteration:
+                    dg_iter = iter(dg_train)
+                    next(dg_iter)
+                    dg_iter_count += 1
+            else:
+                # Skip xBD batch
+                try:
+                    next(xbd_iter)
+                    xbd_iter_count += 1
+                except StopIteration:
+                    xbd_iter = iter(xbd_train)
+                    next(xbd_iter)
+                    xbd_iter_count += 1
+
+    # Calculate remaining steps
+    remaining_steps = max_steps - start_step
+
     # Progress bar for training steps
-    pbar = tqdm(range(max_steps), desc="Training", unit="step", ncols=100)
-    
+    pbar = tqdm(range(remaining_steps), desc="Training", unit="step", ncols=100)
+
     for step in pbar:
-        if step % 2 == 0:
+        # Actual step in epoch (accounting for resumption)
+        actual_step = start_step + step
+        if actual_step % 2 == 0:
             # Even step: DeepGlobe
             try:
                 batch_data = next(dg_iter)
             except StopIteration:
                 dg_iter = iter(dg_train)
                 batch_data = next(dg_iter)
-            
+            dg_iter_count += 1
+
             # Handle both (images, masks) and (images, masks, indices) formats
             if len(batch_data) == 3:
                 images, masks, indices = batch_data
             else:
                 images, masks = batch_data
                 indices = None
-            
+
             images = images.to(device)
             masks = masks.to(device)
 
@@ -292,7 +385,7 @@ def train_one_epoch(
                 with torch.amp.autocast('cuda'):
                     logits = model.forward('deepglobe', images)
                     dg_loss = dg_loss_fn(logits, masks)
-                    
+
                     # Apply uncertainty weighting if enabled
                     if uncertainty_mtl is not None:
                         # Precision = 1 / sigma^2 = exp(-log_var)
@@ -304,7 +397,7 @@ def train_one_epoch(
             else:
                 logits = model.forward('deepglobe', images)
                 dg_loss = dg_loss_fn(logits, masks)
-                
+
                 # Apply uncertainty weighting if enabled
                 if uncertainty_mtl is not None:
                     precision = torch.exp(-uncertainty_mtl.log_vars[0])
@@ -315,7 +408,7 @@ def train_one_epoch(
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
                 raise RuntimeError(
-                    f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}. "
+                    f"Non-finite DeepGlobe loss detected at step {actual_step}: {loss.item()}. "
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
                 )
 
@@ -332,17 +425,17 @@ def train_one_epoch(
                 if max_grad_norm is not None:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 optimizer.step()
-            
+
             dg_losses.append(loss.item())
-            
+
             # Update OHEM sampler with loss feedback
             if dg_ohem is not None and indices is not None:
                 dg_ohem.update_losses(indices, [loss.item()])
-            
+
             # Update progress bar with current loss
             avg_dg_loss = sum(dg_losses) / len(dg_losses)
             pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': '---'})
-        
+
         else:
             # Odd step: xBD
             try:
@@ -350,14 +443,15 @@ def train_one_epoch(
             except StopIteration:
                 xbd_iter = iter(xbd_train)
                 batch_data = next(xbd_iter)
-            
+            xbd_iter_count += 1
+
             # Handle both (images, masks) and (images, masks, indices) formats
             if len(batch_data) == 3:
                 images, masks, indices = batch_data
             else:
                 images, masks = batch_data
                 indices = None
-            
+
             images = images.to(device)
             masks = masks.to(device)
 
@@ -368,7 +462,7 @@ def train_one_epoch(
                 with torch.amp.autocast('cuda'):
                     logits = model.forward('xbd', images)
                     xbd_loss = xbd_loss_fn(logits, masks)
-                    
+
                     # Apply uncertainty weighting if enabled
                     if uncertainty_mtl is not None:
                         # Precision = 1 / sigma^2 = exp(-log_var)
@@ -380,7 +474,7 @@ def train_one_epoch(
             else:
                 logits = model.forward('xbd', images)
                 xbd_loss = xbd_loss_fn(logits, masks)
-                
+
                 # Apply uncertainty weighting if enabled
                 if uncertainty_mtl is not None:
                     precision = torch.exp(-uncertainty_mtl.log_vars[1])
@@ -391,7 +485,7 @@ def train_one_epoch(
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
                 raise RuntimeError(
-                    f"Non-finite xBD loss detected at step {step}: {loss.item()}. "
+                    f"Non-finite xBD loss detected at step {actual_step}: {loss.item()}. "
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
                 )
 
@@ -408,18 +502,35 @@ def train_one_epoch(
                 if max_grad_norm is not None:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 optimizer.step()
-            
+
             xbd_losses.append(loss.item())
-            
+
             # Update OHEM sampler with loss feedback
             if xbd_ohem is not None and indices is not None:
                 xbd_ohem.update_losses(indices, [loss.item()])
-            
+
             # Update progress bar with current loss
             avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
             avg_dg_loss = sum(dg_losses) / len(dg_losses) if dg_losses else 0.0
             pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': f'{avg_xbd_loss:.4f}'})
-    
+
+        # Step Checkpoint (after optimizer step, at end of each step)
+        if step_checkpoint_manager is not None and step_checkpoint_manager.should_save(actual_step):
+            current_global_step = global_step_offset + actual_step + 1
+            step_checkpoint_manager.save_step_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                epoch=epoch,
+                step_in_epoch=actual_step,
+                global_step=current_global_step,
+                best_scores=best_scores or {},
+                is_warmup=False,
+                dg_iter_count=dg_iter_count,
+                xbd_iter_count=xbd_iter_count,
+            )
+
     pbar.close()
 
     # Get final MTL weights if using uncertainty weighting
@@ -433,7 +544,7 @@ def train_one_epoch(
     result = {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
         'xbd_train_loss': sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0,
-        'steps': max_steps,
+        'steps': remaining_steps,  # Steps actually executed in this call
         'bn_frozen_count': bn_count
     }
     result.update(mtl_weights_info)
@@ -701,6 +812,11 @@ def train_multi_task(
     xbd_loss_fn: Optional[nn.Module] = None,
     # Uncertainty-weighted MTL
     uncertainty_mtl: Optional[UncertaintyWeightedMTL] = None,
+    # Step checkpoint parameters
+    step_checkpoint_enabled: bool = False,
+    step_checkpoint_interval: int = 50,
+    # Step resumption state (if resuming mid-epoch)
+    resume_step_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, float]:
     """Main training loop for multi-task segmentation with optional curriculum training.
 
@@ -733,6 +849,9 @@ def train_multi_task(
         dg_loss_fn: Pre-created DeepGlobe loss function (overrides config)
         xbd_loss_fn: Pre-created xBD loss function (overrides config)
         uncertainty_mtl: Uncertainty-weighted MTL module for learnable task balancing
+        step_checkpoint_enabled: Enable step-level checkpointing for power outage recovery
+        step_checkpoint_interval: Save step checkpoint every N steps (default: 50)
+        resume_step_state: State dict for resuming mid-epoch (from step checkpoint)
 
     Returns:
         Dictionary with final best scores
@@ -812,26 +931,49 @@ def train_multi_task(
     # Initialize checkpoint manager
     checkpoint_manager = CheckpointManager(checkpoint_dir)
 
+    # Initialize step checkpoint manager for power outage recovery
+    step_checkpoint_manager = None
+    if step_checkpoint_enabled:
+        step_checkpoint_manager = StepCheckpointManager(
+            checkpoint_dir=checkpoint_dir,
+            save_interval=step_checkpoint_interval,
+            enabled=True
+        )
+        print(f"Step Checkpoint: Enabled (every {step_checkpoint_interval} steps)")
+
     # Training loop
     global_step = 0
-    # Initialize to -1.0 to match CheckpointManager (ensures 0.0 metrics trigger first save)
+    start_epoch = 1
+    start_step = 0  # For mid-epoch resumption
+
+    # Initialize to -1.0 (ensures 0.0 metrics trigger first save)
     best_scores = {
         'dg_mIoU': -1.0,
         'xbd_iou_destroyed': -1.0,
         'combined': -1.0
     }
-    
+
+    # Handle mid-epoch resumption from step checkpoint
+    if resume_step_state is not None:
+        start_epoch = resume_step_state['epoch']
+        start_step = resume_step_state['step_in_epoch'] + 1  # Resume from next step
+        global_step = resume_step_state['global_step']
+        best_scores = resume_step_state.get('best_scores', best_scores)
+        print(f"[Resuming from step checkpoint] Epoch {start_epoch}, step {start_step}")
+
     # Log BN freeze status once at the start
     model.train()
     bn_count = freeze_batchnorm(model)
     print(f"BatchNorm frozen: {bn_count} layers set to eval()")
-    
-    for epoch in range(1, num_epochs + 1):
+
+    for epoch in range(start_epoch, num_epochs + 1):
+        # Determine start_step for this epoch (only non-zero for resumed epoch)
+        epoch_start_step = start_step if epoch == start_epoch else 0
         is_warmup = use_curriculum and epoch <= warmup_epochs
         
         if is_warmup:
             print(f"\n[Stage A warmup] Epoch {epoch}/{num_epochs}")
-            
+
             # Stage A: DeepGlobe-only training
             # If warmup_steps_per_epoch is None but max_steps_per_epoch is set, use it for warmup
             warmup_max_steps = warmup_steps_per_epoch
@@ -840,7 +982,13 @@ def train_multi_task(
             train_metrics = train_one_epoch_dg_only(
                 model, dg_train, optimizer,
                 dg_loss_fn, device, warmup_max_steps,
-                max_grad_norm, scaler
+                max_grad_norm, scaler,
+                step_checkpoint_manager=step_checkpoint_manager,
+                epoch=epoch,
+                start_step=epoch_start_step,
+                global_step_offset=global_step,
+                best_scores=best_scores,
+                scheduler=scheduler,
             )
             global_step += train_metrics.get('steps', 0)
 
@@ -855,28 +1003,28 @@ def train_multi_task(
 
             # Validate (DG-only or full if validate_xbd_during_warmup=True)
             if validate_xbd_during_warmup:
-                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, 
-                                     max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn, 
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True,
+                                     max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn,
                                      xbd_loss_fn=xbd_loss_fn)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
                       f"xBD IoU_destroyed: {val_metrics.get('xbd_iou_destroyed', -1.0):.4f}, "
                       f"xBD macro IoU: {val_metrics.get('xbd_iou_macro', -1.0):.4f}")
             else:
-                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False, 
+                val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False,
                                       max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}")
-            
+
             # Log validation loss during warmup if available
             if logger is not None:
                 if 'dg_loss' in val_metrics and val_metrics['dg_loss'] is not None:
                     logger.log_scalar("val/deepglobe/loss", val_metrics['dg_loss'], epoch)
                 if validate_xbd_during_warmup and 'xbd_loss' in val_metrics and val_metrics['xbd_loss'] is not None:
                     logger.log_scalar("val/xbd/loss", val_metrics['xbd_loss'], epoch)
-            
+
             # Update best scores
             if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
                 best_scores['dg_mIoU'] = val_metrics['dg_mIoU']
-            
+
             if validate_xbd_during_warmup:
                 if 'xbd_iou_destroyed' in val_metrics and val_metrics['xbd_iou_destroyed'] > best_scores['xbd_iou_destroyed']:
                     best_scores['xbd_iou_destroyed'] = val_metrics['xbd_iou_destroyed']
@@ -884,22 +1032,31 @@ def train_multi_task(
                     combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
                     if save_combined_during_warmup and combined_score > best_scores['combined']:
                         best_scores['combined'] = combined_score
-            
-            # Save checkpoints (with warm-up awareness)
-            checkpoint_manager.save_checkpoints(
+
+            # Save checkpoint (single checkpoint mode - always overwrites latest.pth)
+            checkpoint_manager.save_checkpoint(
                 model, optimizer, epoch, global_step, val_metrics, best_scores,
-                is_warmup=True,
-                validate_xbd_during_warmup=validate_xbd_during_warmup,
-                save_combined_during_warmup=save_combined_during_warmup
+                scheduler=scheduler, scaler=scaler
             )
+
+            # Delete step checkpoint after successful epoch completion
+            if step_checkpoint_manager is not None:
+                step_checkpoint_manager.delete_step_checkpoint()
+
         else:
             print(f"\n[Stage B multi-task] Epoch {epoch}/{num_epochs}")
-            
+
             # Stage B: Multi-task alternating training
             train_metrics = train_one_epoch(
                 model, dg_train, xbd_train, optimizer,
                 dg_loss_fn, xbd_loss_fn, device, max_steps_per_epoch,
-                max_grad_norm, scaler, uncertainty_mtl
+                max_grad_norm, scaler, uncertainty_mtl,
+                step_checkpoint_manager=step_checkpoint_manager,
+                epoch=epoch,
+                start_step=epoch_start_step,
+                global_step_offset=global_step,
+                best_scores=best_scores,
+                scheduler=scheduler,
             )
             global_step += train_metrics.get('steps', 0)
 
@@ -969,13 +1126,15 @@ def train_multi_task(
                 if 'xbd_loss' in val_metrics and val_metrics['xbd_loss'] is not None:
                     logger.log_scalar("val/xbd/loss", val_metrics['xbd_loss'], epoch)
 
-            # Save checkpoints (with updated best_scores)
-            checkpoint_manager.save_checkpoints(
+            # Save checkpoint (single checkpoint mode - always overwrites latest.pth)
+            checkpoint_manager.save_checkpoint(
                 model, optimizer, epoch, global_step, val_metrics, best_scores,
-                is_warmup=False,
-                validate_xbd_during_warmup=False,
-                save_combined_during_warmup=False
+                scheduler=scheduler, scaler=scaler
             )
+
+            # Delete step checkpoint after successful epoch completion
+            if step_checkpoint_manager is not None:
+                step_checkpoint_manager.delete_step_checkpoint()
 
             # Early stopping check
             if early_stopping is not None:
@@ -991,24 +1150,18 @@ def train_multi_task(
 
 
 class CheckpointManager:
-    """Manages checkpoint saving for 3 best checkpoints."""
-    
+    """Manages checkpoint saving with single checkpoint mode (always overwrites latest.pth)."""
+
     def __init__(self, checkpoint_dir: Path):
         """Initialize checkpoint manager.
-        
+
         Args:
             checkpoint_dir: Directory to save checkpoints
         """
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Initialize to -1.0 so that 0.0 metrics trigger first checkpoint save
-        # This ensures pilot runs always produce checkpoint files
-        self.best_dg_miou = -1.0
-        self.best_xbd_destroyed = -1.0
-        self.best_combined = -1.0
-    
-    def save_checkpoints(
+
+    def save_checkpoint(
         self,
         model: nn.Module,
         optimizer: torch.optim.Optimizer,
@@ -1016,12 +1169,11 @@ class CheckpointManager:
         global_step: int,
         val_metrics: Dict[str, float],
         best_scores: Dict[str, float],
-        is_warmup: bool = False,
-        validate_xbd_during_warmup: bool = False,
-        save_combined_during_warmup: bool = False
+        scheduler: Optional[Any] = None,
+        scaler: Optional[Any] = None
     ):
-        """Save checkpoints if new best scores are achieved.
-        
+        """Save checkpoint to latest.pth (overwrites previous checkpoint).
+
         Args:
             model: Model to save
             optimizer: Optimizer to save
@@ -1029,68 +1181,11 @@ class CheckpointManager:
             global_step: Current global step
             val_metrics: Current validation metrics
             best_scores: Dictionary tracking best scores
-            is_warmup: Whether we're in warm-up stage (DG-only)
-            validate_xbd_during_warmup: Whether to validate xBD during warm-up
-            save_combined_during_warmup: Whether to save combined checkpoint during warm-up
+            scheduler: Optional learning rate scheduler
+            scaler: Optional GradScaler for AMP
         """
-        # Checkpoint 1: Best DeepGlobe mIoU (always saved)
-        if val_metrics['dg_mIoU'] > self.best_dg_miou:
-            self.best_dg_miou = val_metrics['dg_mIoU']
-            self._save_checkpoint(
-                model, optimizer, epoch, global_step, val_metrics, best_scores,
-                'best_dg_miou.pth', 'dg_mIoU'
-            )
-        
-        # During warm-up, only save xBD/combined if explicitly enabled
-        if is_warmup and not validate_xbd_during_warmup:
-            # Skip xBD checkpoints during warm-up (no xBD metrics available)
-            return
-        
-        # Checkpoint 2: Best xBD IoU_destroyed (only if xBD metrics available)
-        if 'xbd_iou_destroyed' in val_metrics:
-            if val_metrics['xbd_iou_destroyed'] > self.best_xbd_destroyed:
-                self.best_xbd_destroyed = val_metrics['xbd_iou_destroyed']
-                self._save_checkpoint(
-                    model, optimizer, epoch, global_step, val_metrics, best_scores,
-                    'best_xbd_destroyed.pth', 'xbd_iou_destroyed'
-                )
-        
-        # Checkpoint 3: Best combined score (only if xBD metrics available and enabled)
-        if 'xbd_iou_macro' in val_metrics:
-            if not is_warmup or save_combined_during_warmup:
-                combined_score = 0.5 * val_metrics['dg_mIoU'] + 0.5 * val_metrics['xbd_iou_macro']
-                if combined_score > self.best_combined:
-                    self.best_combined = combined_score
-                    self._save_checkpoint(
-                        model, optimizer, epoch, global_step, val_metrics, best_scores,
-                        'best_combined.pth', 'combined'
-                    )
-    
-    def _save_checkpoint(
-        self,
-        model: nn.Module,
-        optimizer: torch.optim.Optimizer,
-        epoch: int,
-        global_step: int,
-        val_metrics: Dict[str, float],
-        best_scores: Dict[str, float],
-        filename: str,
-        metric_name: str
-    ):
-        """Save a checkpoint file.
-        
-        Args:
-            model: Model to save
-            optimizer: Optimizer to save
-            epoch: Current epoch
-            global_step: Current global step
-            val_metrics: Current validation metrics
-            best_scores: Dictionary tracking best scores
-            filename: Checkpoint filename
-            metric_name: Name of metric being saved
-        """
-        checkpoint_path = self.checkpoint_dir / filename
-        
+        checkpoint_path = self.checkpoint_dir / 'latest.pth'
+
         checkpoint = {
             'model_state_dict': model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
@@ -1098,9 +1193,155 @@ class CheckpointManager:
             'global_step': global_step,
             'best_scores': best_scores,
             'val_metrics': val_metrics,
-            'metric_name': metric_name
         }
-        
+
+        if scheduler is not None:
+            checkpoint['scheduler_state_dict'] = scheduler.state_dict()
+        if scaler is not None:
+            checkpoint['scaler_state_dict'] = scaler.state_dict()
+
         torch.save(checkpoint, checkpoint_path)
-        print(f"  Saved checkpoint: {filename} (metric: {metric_name})")
+        print(f"  Saved checkpoint: latest.pth (epoch {epoch}, global_step {global_step})")
+
+
+class StepCheckpointManager:
+    """Manages step-level checkpointing for mid-epoch recovery (e.g., power outages).
+
+    Saves a single overwriting checkpoint every N steps with all state
+    needed to resume training exactly where it left off.
+    """
+
+    def __init__(
+        self,
+        checkpoint_dir: Path,
+        save_interval: int = 50,
+        enabled: bool = False
+    ):
+        """Initialize step checkpoint manager.
+
+        Args:
+            checkpoint_dir: Directory to save step checkpoint
+            save_interval: Save checkpoint every N steps
+            enabled: Whether step checkpointing is enabled
+        """
+        self.checkpoint_dir = Path(checkpoint_dir)
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        self.save_interval = save_interval
+        self.enabled = enabled
+        self.checkpoint_path = self.checkpoint_dir / "step_checkpoint.pth"
+
+    def should_save(self, step: int) -> bool:
+        """Check if we should save at this step.
+
+        Args:
+            step: Current step in epoch (0-indexed)
+
+        Returns:
+            True if checkpoint should be saved
+        """
+        if not self.enabled:
+            return False
+        # Save at intervals, but not at step 0
+        return step > 0 and (step + 1) % self.save_interval == 0
+
+    def save_step_checkpoint(
+        self,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        scheduler: Optional[Any],
+        scaler: Optional[Any],
+        epoch: int,
+        step_in_epoch: int,
+        global_step: int,
+        best_scores: Dict[str, float],
+        is_warmup: bool,
+        dg_iter_count: int,
+        xbd_iter_count: int = 0,
+    ):
+        """Save step-level checkpoint with all resumption data.
+
+        This checkpoint contains everything needed to resume training
+        at exactly this step within the epoch.
+
+        Args:
+            model: Model to save
+            optimizer: Optimizer to save
+            scheduler: Optional learning rate scheduler
+            scaler: Optional GradScaler for AMP
+            epoch: Current epoch number
+            step_in_epoch: Current step within the epoch
+            global_step: Total training steps
+            best_scores: Dictionary tracking best scores
+            is_warmup: Whether in warmup stage
+            dg_iter_count: Number of batches consumed from DeepGlobe dataloader
+            xbd_iter_count: Number of batches consumed from xBD dataloader
+        """
+        import random
+        import numpy as np
+
+        # Capture random states for reproducibility
+        random_states = {
+            'torch_rng_state': torch.get_rng_state(),
+            'torch_cuda_rng_state': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            'numpy_rng_state': np.random.get_state(),
+            'python_rng_state': random.getstate(),
+        }
+
+        checkpoint = {
+            # Model and optimizer
+            'model_state_dict': model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+
+            # Training position
+            'epoch': epoch,
+            'step_in_epoch': step_in_epoch,
+            'global_step': global_step,
+            'is_warmup': is_warmup,
+
+            # Best scores
+            'best_scores': best_scores,
+
+            # Scheduler state
+            'scheduler_state_dict': scheduler.state_dict() if scheduler is not None else None,
+
+            # GradScaler state (AMP)
+            'scaler_state_dict': scaler.state_dict() if scaler is not None else None,
+
+            # DataLoader position (for approximate resumption)
+            'dg_iter_count': dg_iter_count,
+            'xbd_iter_count': xbd_iter_count,
+
+            # Random states
+            'random_states': random_states,
+
+            # Metadata
+            'is_step_checkpoint': True,
+        }
+
+        torch.save(checkpoint, self.checkpoint_path)
+        print(f"  [Step Checkpoint] Saved at epoch {epoch}, step {step_in_epoch + 1} (global_step {global_step})")
+
+    def load_step_checkpoint(self) -> Optional[Dict]:
+        """Load step checkpoint if it exists.
+
+        Returns:
+            Checkpoint dict if exists, None otherwise
+        """
+        if not self.checkpoint_path.exists():
+            return None
+
+        checkpoint = torch.load(self.checkpoint_path, map_location='cpu')
+
+        # Verify it's a step checkpoint
+        if not checkpoint.get('is_step_checkpoint', False):
+            print(f"  [Warning] Checkpoint at {self.checkpoint_path} is not a step checkpoint")
+            return None
+
+        return checkpoint
+
+    def delete_step_checkpoint(self):
+        """Delete step checkpoint after epoch completes successfully."""
+        if self.checkpoint_path.exists():
+            self.checkpoint_path.unlink()
+            print(f"  [Step Checkpoint] Deleted after successful epoch completion")
 
