@@ -325,6 +325,11 @@ class DeepGlobeLoss(nn.Module):
         Returns:
             Scalar loss tensor
         """
+        # Guard: if all pixels are ignore_index, skip CE/Dice to avoid NaN.
+        # Use a zero loss connected to logits for a valid backward pass.
+        if (target != 6).sum() == 0:
+            return logits.sum() * 0.0
+
         # Use functional cross-entropy with weight parameter (device-safe via registered buffer)
         # self.ce_weight is a registered buffer, so it automatically moves with model.to(device)
         ce_loss = F.cross_entropy(logits, target, weight=self.ce_weight, ignore_index=6)
