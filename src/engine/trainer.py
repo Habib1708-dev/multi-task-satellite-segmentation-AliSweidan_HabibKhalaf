@@ -378,6 +378,14 @@ def train_one_epoch(
             images = images.to(device)
             masks = masks.to(device)
 
+            # Guard against non-finite inputs
+            if not torch.isfinite(images).all():
+                print(f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros.")
+                images = torch.nan_to_num(images, nan=0.0, posinf=0.0, neginf=0.0)
+            if masks.is_floating_point() and (not torch.isfinite(masks).all()):
+                print(f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros.")
+                masks = torch.nan_to_num(masks, nan=0.0, posinf=6.0, neginf=0.0)
+
             optimizer.zero_grad()
 
             # Forward with optional AMP (PyTorch 2.9+ API)
@@ -388,10 +396,12 @@ def train_one_epoch(
 
                     # Apply uncertainty weighting if enabled
                     if uncertainty_mtl is not None:
+                        # Clamp log_var to prevent exp() overflow/underflow with AMP float16
+                        log_var_clamped = uncertainty_mtl.log_vars[0].clamp(min=-10.0, max=10.0)
                         # Precision = 1 / sigma^2 = exp(-log_var)
-                        precision = torch.exp(-uncertainty_mtl.log_vars[0])
+                        precision = torch.exp(-log_var_clamped)
                         # Weighted loss: precision * loss + 0.5 * log_var (regularization term)
-                        loss = precision * dg_loss + 0.5 * uncertainty_mtl.log_vars[0]
+                        loss = precision * dg_loss + 0.5 * log_var_clamped
                     else:
                         loss = dg_loss
             else:
@@ -400,8 +410,9 @@ def train_one_epoch(
 
                 # Apply uncertainty weighting if enabled
                 if uncertainty_mtl is not None:
-                    precision = torch.exp(-uncertainty_mtl.log_vars[0])
-                    loss = precision * dg_loss + 0.5 * uncertainty_mtl.log_vars[0]
+                    log_var_clamped = uncertainty_mtl.log_vars[0].clamp(min=-10.0, max=10.0)
+                    precision = torch.exp(-log_var_clamped)
+                    loss = precision * dg_loss + 0.5 * log_var_clamped
                 else:
                     loss = dg_loss
 
@@ -455,6 +466,14 @@ def train_one_epoch(
             images = images.to(device)
             masks = masks.to(device)
 
+            # Guard against non-finite inputs
+            if not torch.isfinite(images).all():
+                print(f"[WARN] Non-finite xBD images at step {actual_step}; replacing with zeros.")
+                images = torch.nan_to_num(images, nan=0.0, posinf=0.0, neginf=0.0)
+            if masks.is_floating_point() and (not torch.isfinite(masks).all()):
+                print(f"[WARN] Non-finite xBD masks at step {actual_step}; replacing with zeros.")
+                masks = torch.nan_to_num(masks, nan=0.0, posinf=4.0, neginf=0.0)
+
             optimizer.zero_grad()
 
             # Forward with optional AMP (PyTorch 2.9+ API)
@@ -465,10 +484,12 @@ def train_one_epoch(
 
                     # Apply uncertainty weighting if enabled
                     if uncertainty_mtl is not None:
+                        # Clamp log_var to prevent exp() overflow/underflow with AMP float16
+                        log_var_clamped = uncertainty_mtl.log_vars[1].clamp(min=-10.0, max=10.0)
                         # Precision = 1 / sigma^2 = exp(-log_var)
-                        precision = torch.exp(-uncertainty_mtl.log_vars[1])
+                        precision = torch.exp(-log_var_clamped)
                         # Weighted loss: precision * loss + 0.5 * log_var (regularization term)
-                        loss = precision * xbd_loss + 0.5 * uncertainty_mtl.log_vars[1]
+                        loss = precision * xbd_loss + 0.5 * log_var_clamped
                     else:
                         loss = xbd_loss
             else:
@@ -477,8 +498,9 @@ def train_one_epoch(
 
                 # Apply uncertainty weighting if enabled
                 if uncertainty_mtl is not None:
-                    precision = torch.exp(-uncertainty_mtl.log_vars[1])
-                    loss = precision * xbd_loss + 0.5 * uncertainty_mtl.log_vars[1]
+                    log_var_clamped = uncertainty_mtl.log_vars[1].clamp(min=-10.0, max=10.0)
+                    precision = torch.exp(-log_var_clamped)
+                    loss = precision * xbd_loss + 0.5 * log_var_clamped
                 else:
                     loss = xbd_loss
 

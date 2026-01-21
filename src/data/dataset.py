@@ -60,6 +60,16 @@ class DeepGlobeDataset(Dataset):
         
         # Load mask (single-channel integer)
         mask = np.array(Image.open(mask_path), dtype=np.int64)
+
+        # Guard against NaN/Inf and invalid class ids in raw data
+        if not np.isfinite(image).all():
+            image = np.nan_to_num(image, nan=0.0, posinf=255.0, neginf=0.0).astype(np.uint8)
+        if not np.isfinite(mask).all():
+            mask = np.nan_to_num(mask, nan=0.0, posinf=6.0, neginf=0.0).astype(np.int64)
+        if mask.min() < 0 or mask.max() > 6:
+            print(f"[WARN] DeepGlobe mask out of range at idx={idx}: "
+                  f"min={mask.min()} max={mask.max()} (clipping to [0,6])")
+            mask = np.clip(mask, 0, 6).astype(np.int64)
         
         # Apply transforms
         if self.transform:
@@ -150,6 +160,16 @@ class XBDDataset(Dataset):
         
         # Load mask (single-channel integer)
         mask = np.array(Image.open(mask_path), dtype=np.int64)
+
+        # Guard against NaN/Inf and invalid class ids in raw data
+        if not np.isfinite(image).all():
+            image = np.nan_to_num(image, nan=0.0, posinf=255.0, neginf=0.0).astype(np.uint8)
+        if not np.isfinite(mask).all():
+            mask = np.nan_to_num(mask, nan=0.0, posinf=4.0, neginf=0.0).astype(np.int64)
+        if mask.min() < 0 or mask.max() > 4:
+            print(f"[WARN] xBD mask out of range at idx={idx}: "
+                  f"min={mask.min()} max={mask.max()} (clipping to [0,4])")
+            mask = np.clip(mask, 0, 4).astype(np.int64)
         
         # Apply transforms
         if self.transform:
