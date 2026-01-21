@@ -1001,6 +1001,10 @@ def train_multi_task(
                 current_lr = optimizer.param_groups[0]['lr']
                 logger.log_learning_rate(current_lr, epoch)
 
+            # Clear GPU cache before validation to prevent OOM
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
             # Validate (DG-only or full if validate_xbd_during_warmup=True)
             if validate_xbd_during_warmup:
                 val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True,
@@ -1077,9 +1081,13 @@ def train_multi_task(
                 logger.log_scalar("train/deepglobe/loss", train_metrics['dg_train_loss'], epoch)
                 logger.log_scalar("train/xbd/loss", train_metrics['xbd_train_loss'], epoch)
 
+            # Clear GPU cache before validation to prevent OOM
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
             # Validate (full multi-task)
-            val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True, 
-                                 max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn, 
+            val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True,
+                                 max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn,
                                  xbd_loss_fn=xbd_loss_fn)
             
             print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
