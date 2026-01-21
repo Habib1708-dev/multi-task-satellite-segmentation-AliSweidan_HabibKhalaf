@@ -102,9 +102,11 @@ class SoftDiceLoss(nn.Module):
         dice_per_class = dice_per_class * present
         denom = present.sum(dim=1).clamp_min(1.0)  # avoid divide by zero
         dice = dice_per_class.sum(dim=1) / denom
-        
+
         # Return 1 - dice (loss) averaged over batch
-        return (1.0 - dice).mean()
+        # Clamp to valid range [0, 1] to prevent any numerical edge cases
+        loss = (1.0 - dice).mean()
+        return loss.clamp(min=0.0, max=1.0)
 
 
 class FocalLoss(nn.Module):
@@ -176,7 +178,9 @@ class FocalLoss(nn.Module):
         focal_loss = focal_loss * valid_mask.float()  # [B, H, W]
         valid_count = valid_mask.float().sum()
         if valid_count > 0:
-            return focal_loss.sum() / valid_count
+            result = focal_loss.sum() / valid_count
+            # Clamp final output to prevent extreme values with AMP float16
+            return result.clamp(max=100.0)
         else:
             # No valid pixels, return zero loss
             return torch.tensor(0.0, device=logits.device, dtype=logits.dtype, requires_grad=True)
@@ -327,14 +331,21 @@ class DeepGlobeLoss(nn.Module):
         # Clamp CE loss to prevent Inf/NaN with AMP float16
         ce_loss = ce_loss.clamp(max=100.0)
         loss = ce_loss
-        
+
         if self.use_dice:
-            loss = loss + self.dice_weight * self.dice_loss(logits, target)
-        
+            dice_loss = self.dice_loss(logits, target)
+            # Clamp dice loss component
+            dice_loss = dice_loss.clamp(max=100.0)
+            loss = loss + self.dice_weight * dice_loss
+
         if self.use_focal:
-            loss = loss + self.focal_weight * self.focal_loss(logits, target)
-        
-        return loss
+            focal_loss = self.focal_loss(logits, target)
+            # Clamp focal loss component
+            focal_loss = focal_loss.clamp(max=100.0)
+            loss = loss + self.focal_weight * focal_loss
+
+        # Final safety clamp on combined loss
+        return loss.clamp(max=100.0)
 
 
 class XBDLoss(nn.Module):
@@ -389,15 +400,25 @@ class XBDLoss(nn.Module):
         Returns:
             Scalar loss tensor
         """
-        loss = self.ce_loss(logits, target)
+        ce_loss = self.ce_loss(logits, target)
+        # Clamp CE loss to prevent Inf/NaN with AMP float16
+        ce_loss = ce_loss.clamp(max=100.0)
+        loss = ce_loss
 
         if self.use_dice:
-            loss = loss + self.dice_weight * self.dice_loss(logits, target)
+            dice_loss = self.dice_loss(logits, target)
+            # Clamp dice loss component
+            dice_loss = dice_loss.clamp(max=100.0)
+            loss = loss + self.dice_weight * dice_loss
 
         if self.use_focal:
-            loss = loss + self.focal_weight * self.focal_loss(logits, target)
+            focal_loss = self.focal_loss(logits, target)
+            # Clamp focal loss component
+            focal_loss = focal_loss.clamp(max=100.0)
+            loss = loss + self.focal_weight * focal_loss
 
-        return loss
+        # Final safety clamp on combined loss
+        return loss.clamp(max=100.0)
 
 
 # =============================================================================
@@ -504,7 +525,9 @@ class UnifiedFocalLoss(nn.Module):
         # Mean over valid pixels
         valid_count = valid_mask.float().sum()
         if valid_count > 0:
-            return loss.sum() / valid_count
+            result = loss.sum() / valid_count
+            # Clamp final output to prevent extreme values with AMP float16
+            return result.clamp(max=100.0)
         else:
             return torch.tensor(0.0, device=logits.device, dtype=logits.dtype, requires_grad=True)
 
@@ -628,7 +651,9 @@ class TopKDiceLoss(nn.Module):
         denom = present.sum(dim=1).clamp(min=1.0)
         dice = dice_per_class.sum(dim=1) / denom
 
-        return (1.0 - dice).mean()
+        # Clamp to valid range [0, 1] to prevent any numerical edge cases
+        loss = (1.0 - dice).mean()
+        return loss.clamp(min=0.0, max=1.0)
 
 
 class UncertaintyWeightedMTL(nn.Module):
@@ -803,15 +828,23 @@ class AdvancedLoss(nn.Module):
         loss = torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
 
         if self.unified_focal is not None:
-            loss = loss + self.unified_focal_weight * self.unified_focal(logits, target)
+            focal_loss = self.unified_focal(logits, target)
+            # Clamp each component to prevent Inf/NaN with AMP float16
+            focal_loss = focal_loss.clamp(max=100.0)
+            loss = loss + self.unified_focal_weight * focal_loss
 
         if self.topk_dice is not None:
-            loss = loss + self.topk_dice_weight * self.topk_dice(logits, target)
+            topk_loss = self.topk_dice(logits, target)
+            topk_loss = topk_loss.clamp(max=100.0)
+            loss = loss + self.topk_dice_weight * topk_loss
 
         if self.lovasz is not None:
-            loss = loss + self.lovasz_weight * self.lovasz(logits, target)
+            lovasz_loss = self.lovasz(logits, target)
+            lovasz_loss = lovasz_loss.clamp(max=100.0)
+            loss = loss + self.lovasz_weight * lovasz_loss
 
-        return loss
+        # Final safety clamp on combined loss
+        return loss.clamp(max=100.0)
 
 
 def create_loss_function(

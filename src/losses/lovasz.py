@@ -141,7 +141,9 @@ def lovasz_softmax_flat(
     if len(losses) == 0:
         return probs.sum() * 0.0  # Return 0 with gradient
 
-    return torch.stack(losses).mean()
+    # Clamp final output to prevent extreme values with AMP float16
+    result = torch.stack(losses).mean()
+    return result.clamp(max=100.0)
 
 
 class LovaszSoftmaxLoss(nn.Module):
