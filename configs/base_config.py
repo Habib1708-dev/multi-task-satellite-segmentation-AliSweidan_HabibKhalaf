@@ -103,7 +103,7 @@ BASE_CONFIG = {
 
         # TopKDiceLoss parameters
         "use_topk_dice": True,
-        "topk_k": 0.3,                  # Top 30% hardest pixels
+        "topk_k": 0.25,                 # Top 25% hardest pixels (more conservative)
         "topk_dice_weight": 0.5,        # Weight in combined loss
 
         # LovászSoftmaxLoss parameters
@@ -184,6 +184,28 @@ BASE_CONFIG = {
     "dg_use_class_weights": True,      # Enable class-weighted CE loss
     "dg_weight_scheme": "log_inv",      # Options: "log_inv" or "inv_norm"
     "dg_weight_k": 1.02,                # Parameter for log_inv scheme
+
+    # ============================================================================
+    # xBD CLASS WEIGHTING CONFIGURATION
+    # ============================================================================
+
+    # xBD class percentages (from dataset statistics)
+    # Classes: 0=Background, 1=No Damage, 2=Minor, 3=Major, 4=Destroyed
+    "xbd_class_percentages": {
+        0: 96.69,  # Background
+        1: 2.53,   # No Damage
+        2: 0.29,   # Minor Damage
+        3: 0.30,   # Major Damage
+        4: 0.19    # Destroyed
+    },
+
+    # Class weighting for xBD CrossEntropyLoss
+    "xbd_use_class_weights": True,
+    "xbd_weight_scheme": "log_inv",     # Options: "log_inv" or "inv_norm"
+    "xbd_weight_k": 1.02,               # Parameter for log_inv scheme
+    "xbd_weight_clip": 5.0,             # Max class weight cap
+    "xbd_use_focal_alpha": False,       # Optional: use class weights as focal alpha
+    "xbd_label_smoothing": 0.1,         # Keep label smoothing for stability
     
     # ============================================================================
     # CURRICULUM TRAINING CONFIGURATION
@@ -207,6 +229,45 @@ BASE_CONFIG = {
         "temperature": 1.0,            # Hardness preference (higher = more focus on hard examples)
         "warmup_batches": 100,         # Uniform sampling before OHEM kicks in
         "eps": 0.1,                    # Small constant to avoid zero probability
+    },
+
+    # ============================================================================
+    # DENSITY-AWARE RARE CLASS SAMPLING
+    # ============================================================================
+
+    "rare_sampling": {
+        "enabled": True,
+        "enable_dg": True,
+        "enable_xbd": True,
+        "override_xbd_bucket": True,        # Use rare sampling instead of bucket sampler
+
+        # Rare class ids for density-aware sampling
+        "rare_class_ids_dg": [2, 4, 5],     # Rangeland, Water, Barren are rare in DeepGlobe
+        "rare_class_ids_xbd": [2, 3, 4],    # Minor/Major/Destroyed are rare in xBD
+
+        # Density buckets (rare pixel % in tile)
+        "density_buckets": [
+            {"name": "background", "min_pct": 0.0, "max_pct": 0.0, "weight": 1.0},
+            {"name": "very_low", "min_pct": 0.0, "max_pct": 0.1, "weight": 1.5},
+            {"name": "low", "min_pct": 0.1, "max_pct": 1.0, "weight": 2.5},
+            {"name": "medium", "min_pct": 1.0, "max_pct": 5.0, "weight": 4.0},
+            {"name": "high", "min_pct": 5.0, "max_pct": None, "weight": 6.0},
+        ],
+
+        # Safety caps and normalization
+        "min_weight": 1.0,
+        "max_weight": 6.0,
+        "normalize_weights": True,
+
+        # Blend weights for sampling mixture (rare + OHEM + random)
+        "blend_weights": {
+            "rare": 0.5,
+            "ohem": 0.3,
+            "random": 0.2
+        },
+
+        # OHEM is fine-tuning: skip OHEM during warmup
+        "disable_ohem_during_warmup": True
     },
 
     # ============================================================================
@@ -299,7 +360,8 @@ BASE_CONFIG = {
         "use_wandb": False,        # Enable Weights & Biases logging (requires wandb account)
         "log_dir": "runs/",        # Directory for logs (relative to project root)
         "log_images_every_n_epochs": 5,  # Log sample predictions every N epochs (0 to disable)
-        "log_gradients": False     # Log gradient histograms (can slow down training)
+        "log_gradients": False,    # Log gradient histograms (can slow down training)
+        "log_per_class_metrics": True  # Log per-class IoU/Dice for validation
     }
 }
 

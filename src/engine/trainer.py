@@ -83,6 +83,203 @@ def _log_step_message(pbar: Optional[tqdm], message: str):
         print(message)
 
 
+def _log_tensor_stats(pbar: Optional[tqdm], name: str, tensor: Optional[torch.Tensor]):
+    """Log basic tensor stats for debugging NaN/Inf issues."""
+    if tensor is None:
+        _log_step_message(pbar, f"[DEBUG] {name}: <None>")
+        return
+    try:
+        with torch.no_grad():
+            t = tensor.detach()
+            finite_mask = torch.isfinite(t)
+            finite_count = int(finite_mask.sum().item())
+            total_count = int(t.numel())
+            non_finite_count = total_count - finite_count
+            if finite_count > 0:
+                t_finite = t[finite_mask].float()
+                t_min = t_finite.min().item()
+                t_max = t_finite.max().item()
+                t_mean = t_finite.mean().item()
+                t_std = t_finite.std().item()
+            else:
+                t_min = float("nan")
+                t_max = float("nan")
+                t_mean = float("nan")
+                t_std = float("nan")
+            _log_step_message(
+                pbar,
+                f"[DEBUG] {name}: finite {finite_count}/{total_count} "
+                f"(non-finite={non_finite_count}) | "
+                f"min={t_min:.6g} max={t_max:.6g} mean={t_mean:.6g} std={t_std:.6g}"
+            )
+    except Exception as exc:
+        _log_step_message(pbar, f"[DEBUG] {name}: failed to compute stats ({exc})")
+
+
+def print_sampling_diagnostics(dg_train: DataLoader, xbd_train: DataLoader, config: Optional[Dict] = None):
+    """Print sampling configuration diagnostics.
+    
+    Args:
+        dg_train: DeepGlobe training DataLoader
+        xbd_train: xBD training DataLoader
+        config: Optional config dict for additional context
+    """
+    print(f"\n{'='*60}")
+    print(f"SAMPLING DIAGNOSTICS")
+    print(f"{'='*60}")
+    
+    # Check OHEM settings for DeepGlobe
+    dg_ohem = getattr(dg_train, 'ohem_sampler', None)
+    if dg_ohem is not None:
+        print(f"\n  [DeepGlobe OHEM Sampler]")
+        print(f"    Dataset size: {dg_ohem.dataset_size}")
+        print(f"    Batch size: {dg_ohem.batch_size}")
+        print(f"    Steps per epoch: {dg_ohem.steps_per_epoch}")
+        print(f"    Temperature: {dg_ohem.temperature}")
+        print(f"    Warmup batches: {dg_ohem.warmup_batches}")
+        print(f"    Prob update freq: {dg_ohem.prob_update_frequency}")
+        
+        # Blend weights
+        blend = dg_ohem.blend_weights
+        print(f"    Blend weights: rare={blend.get('rare', 0):.1%}, ohem={blend.get('ohem', 0):.1%}, random={blend.get('random', 0):.1%}")
+        
+        # External probs (rare sampling)
+        if dg_ohem.external_probs is not None:
+            ext = dg_ohem.external_probs
+            print(f"    Rare sampling: ENABLED (probs min={ext.min():.6f}, max={ext.max():.6f}, mean={ext.mean():.6f})")
+        else:
+            print(f"    Rare sampling: DISABLED")
+        
+        print(f"    OHEM during warmup: {'DISABLED' if dg_ohem.disable_ohem_during_warmup else 'ENABLED'}")
+    else:
+        print(f"\n  [DeepGlobe] Standard sampling (no OHEM)")
+    
+    # Check OHEM settings for xBD
+    xbd_ohem = getattr(xbd_train, 'ohem_sampler', None)
+    if xbd_ohem is not None:
+        print(f"\n  [xBD OHEM Sampler]")
+        print(f"    Dataset size: {xbd_ohem.dataset_size}")
+        print(f"    Batch size: {xbd_ohem.batch_size}")
+        print(f"    Steps per epoch: {xbd_ohem.steps_per_epoch}")
+        print(f"    Temperature: {xbd_ohem.temperature}")
+        print(f"    Warmup batches: {xbd_ohem.warmup_batches}")
+        print(f"    Prob update freq: {xbd_ohem.prob_update_frequency}")
+        
+        # Blend weights
+        blend = xbd_ohem.blend_weights
+        print(f"    Blend weights: rare={blend.get('rare', 0):.1%}, ohem={blend.get('ohem', 0):.1%}, random={blend.get('random', 0):.1%}")
+        
+        # External probs (rare sampling)
+        if xbd_ohem.external_probs is not None:
+            ext = xbd_ohem.external_probs
+            print(f"    Rare sampling: ENABLED (probs min={ext.min():.6f}, max={ext.max():.6f}, mean={ext.mean():.6f})")
+        else:
+            print(f"    Rare sampling: DISABLED")
+        
+        print(f"    OHEM during warmup: {'DISABLED' if xbd_ohem.disable_ohem_during_warmup else 'ENABLED'}")
+    else:
+        print(f"\n  [xBD] Standard/bucket sampling (no OHEM)")
+    
+    # Config-level info
+    if config is not None:
+        ohem_cfg = config.get("ohem", {})
+        rare_cfg = config.get("rare_sampling", {})
+        print(f"\n  [Config Summary]")
+        print(f"    OHEM enabled: {ohem_cfg.get('enabled', False)}")
+        print(f"    Rare sampling enabled: {rare_cfg.get('enabled', False)}")
+        if rare_cfg.get('enabled', False):
+            print(f"      DG rare classes: {rare_cfg.get('rare_class_ids_dg', [])}")
+            print(f"      xBD rare classes: {rare_cfg.get('rare_class_ids_xbd', [])}")
+            blend = rare_cfg.get('blend_weights', {})
+            print(f"      Blend: rare={blend.get('rare', 0)}, ohem={blend.get('ohem', 0)}, random={blend.get('random', 0)}")
+    
+    print(f"{'='*60}\n")
+
+
+def print_loss_diagnostics(loss_fn: nn.Module, task: str, config: Optional[Dict] = None):
+    """Print detailed loss configuration diagnostics.
+    
+    Args:
+        loss_fn: The loss function module
+        task: Task name ("deepglobe" or "xbd")
+        config: Optional config dict for additional context
+    """
+    print(f"\n{'='*60}")
+    print(f"LOSS DIAGNOSTICS: {task.upper()}")
+    print(f"{'='*60}")
+    
+    loss_class = loss_fn.__class__.__name__
+    print(f"  Loss class: {loss_class}")
+    
+    # Handle DeepGlobeLoss
+    if loss_class == "DeepGlobeLoss":
+        components = ["CE (weight=1.0)"]
+        if hasattr(loss_fn, 'use_dice') and loss_fn.use_dice:
+            components.append(f"Dice (weight={loss_fn.dice_weight})")
+        if hasattr(loss_fn, 'use_focal') and loss_fn.use_focal:
+            components.append(f"Focal (weight={loss_fn.focal_weight})")
+        print(f"  Components: {' + '.join(components)}")
+        
+        # CE class weights
+        if hasattr(loss_fn, 'ce_weight') and loss_fn.ce_weight is not None:
+            w = loss_fn.ce_weight
+            print(f"  CE class weights: ENABLED")
+            print(f"    Shape: {w.shape}")
+            print(f"    Values: {w.tolist()}")
+            print(f"    Min/Max/Mean: {w.min().item():.4f} / {w.max().item():.4f} / {w.mean().item():.4f}")
+        else:
+            print(f"  CE class weights: DISABLED (uniform)")
+    
+    # Handle XBDLoss
+    elif loss_class == "XBDLoss":
+        components = ["CE (weight=1.0)"]
+        if hasattr(loss_fn, 'use_dice') and loss_fn.use_dice:
+            components.append(f"Dice (weight={loss_fn.dice_weight})")
+        if hasattr(loss_fn, 'use_focal') and loss_fn.use_focal:
+            components.append(f"Focal (weight={loss_fn.focal_weight})")
+        print(f"  Components: {' + '.join(components)}")
+        
+        if hasattr(loss_fn, 'label_smoothing'):
+            print(f"  Label smoothing: {loss_fn.label_smoothing}")
+        
+        # CE class weights
+        if hasattr(loss_fn, 'ce_weight') and loss_fn.ce_weight is not None:
+            w = loss_fn.ce_weight
+            print(f"  CE class weights: ENABLED")
+            print(f"    Shape: {w.shape}")
+            print(f"    Values: {w.tolist()}")
+            print(f"    Min/Max/Mean: {w.min().item():.4f} / {w.max().item():.4f} / {w.mean().item():.4f}")
+        else:
+            print(f"  CE class weights: DISABLED (uniform)")
+    
+    # Handle AdvancedLoss
+    elif loss_class == "AdvancedLoss":
+        components = []
+        if hasattr(loss_fn, 'unified_focal') and loss_fn.unified_focal is not None:
+            components.append(f"UnifiedFocal (weight={loss_fn.unified_focal_weight})")
+        if hasattr(loss_fn, 'topk_dice') and loss_fn.topk_dice is not None:
+            components.append(f"TopKDice (weight={loss_fn.topk_dice_weight})")
+        if hasattr(loss_fn, 'lovasz') and loss_fn.lovasz is not None:
+            components.append(f"Lovasz (weight={loss_fn.lovasz_weight})")
+        print(f"  Components: {' + '.join(components) if components else 'NONE'}")
+        print(f"  CE class weights: NOT SUPPORTED (AdvancedLoss ignores class weights!)")
+        print(f"  WARNING: If dg_use_class_weights=True in config, weights are IGNORED!")
+    
+    else:
+        print(f"  Unknown loss class - no detailed diagnostics available")
+    
+    # Print config-level info if available
+    if config is not None:
+        loss_type_key = "loss_type_lc" if task.lower() == "deepglobe" else "loss_type_dmg"
+        actual_loss_type = config.get(loss_type_key, "unknown")
+        print(f"  Config loss_type: {actual_loss_type}")
+        
+        if config.get("use_advanced_losses", False) and actual_loss_type == "advanced":
+            print(f"  NOTE: use_advanced_losses=True forced loss_type to 'advanced'")
+    
+    print(f"{'='*60}\n")
+
+
 def train_one_epoch_dg_only(
     model: MultiTaskSegmentationModel,
     dg_train: DataLoader,
@@ -540,6 +737,30 @@ def train_one_epoch(
 
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
+                _log_step_message(pbar, "\n[ERROR] Non-finite DeepGlobe loss diagnostics:")
+                _log_step_message(pbar, f"  Step: {actual_step}")
+                lr = None
+                try:
+                    lr = optimizer.param_groups[0].get("lr")
+                except Exception:
+                    lr = None
+                if lr is not None:
+                    _log_step_message(pbar, f"  LR: {lr}")
+                _log_tensor_stats(pbar, "dg_images", images)
+                _log_tensor_stats(pbar, "dg_masks", masks)
+                _log_tensor_stats(pbar, "dg_logits", logits)
+                _log_tensor_stats(pbar, "dg_loss_raw", dg_loss)
+                _log_tensor_stats(pbar, "dg_loss_weighted", loss)
+                if uncertainty_mtl is not None:
+                    try:
+                        log_var = uncertainty_mtl.log_vars[0].detach()
+                        log_var_clamped = log_var.clamp(min=-10.0, max=10.0)
+                        precision = torch.exp(-log_var_clamped)
+                        _log_tensor_stats(pbar, "dg_log_var", log_var)
+                        _log_tensor_stats(pbar, "dg_log_var_clamped", log_var_clamped)
+                        _log_tensor_stats(pbar, "dg_precision", precision)
+                    except Exception as exc:
+                        _log_step_message(pbar, f"[DEBUG] Failed to log uncertainty stats: {exc}")
                 raise RuntimeError(
                     f"Non-finite DeepGlobe loss detected at step {actual_step}: {loss.item()}. "
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
@@ -644,6 +865,30 @@ def train_one_epoch(
 
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
+                _log_step_message(pbar, "\n[ERROR] Non-finite xBD loss diagnostics:")
+                _log_step_message(pbar, f"  Step: {actual_step}")
+                lr = None
+                try:
+                    lr = optimizer.param_groups[0].get("lr")
+                except Exception:
+                    lr = None
+                if lr is not None:
+                    _log_step_message(pbar, f"  LR: {lr}")
+                _log_tensor_stats(pbar, "xbd_images", images)
+                _log_tensor_stats(pbar, "xbd_masks", masks)
+                _log_tensor_stats(pbar, "xbd_logits", logits)
+                _log_tensor_stats(pbar, "xbd_loss_raw", xbd_loss)
+                _log_tensor_stats(pbar, "xbd_loss_weighted", loss)
+                if uncertainty_mtl is not None:
+                    try:
+                        log_var = uncertainty_mtl.log_vars[1].detach()
+                        log_var_clamped = log_var.clamp(min=-10.0, max=10.0)
+                        precision = torch.exp(-log_var_clamped)
+                        _log_tensor_stats(pbar, "xbd_log_var", log_var)
+                        _log_tensor_stats(pbar, "xbd_log_var_clamped", log_var_clamped)
+                        _log_tensor_stats(pbar, "xbd_precision", precision)
+                    except Exception as exc:
+                        _log_step_message(pbar, f"[DEBUG] Failed to log uncertainty stats: {exc}")
                 raise RuntimeError(
                     f"Non-finite xBD loss detected at step {actual_step}: {loss.item()}. "
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
@@ -1093,10 +1338,28 @@ def train_multi_task(
     else:
         print("Using pre-created xBD loss function")
 
+    # Print detailed loss diagnostics for debugging
+    print_loss_diagnostics(dg_loss_fn, "deepglobe", config)
+    print_loss_diagnostics(xbd_loss_fn, "xbd", config)
+
+    # Print sampling diagnostics
+    print_sampling_diagnostics(dg_train, xbd_train, config)
+
     # Setup uncertainty-weighted MTL if provided
     if uncertainty_mtl is not None:
         uncertainty_mtl = uncertainty_mtl.to(device)
-        print(f"Uncertainty-weighted MTL: Enabled (learnable task weights)")
+        print(f"\n{'='*60}")
+        print(f"UNCERTAINTY-WEIGHTED MTL: ENABLED")
+        print(f"{'='*60}")
+        print(f"  Learnable task weights: Yes")
+        if hasattr(uncertainty_mtl, 'log_vars'):
+            log_vars = uncertainty_mtl.log_vars.detach()
+            precisions = torch.exp(-log_vars)
+            print(f"  Initial log_vars: {log_vars.tolist()}")
+            print(f"  Initial precisions (exp(-log_var)): {precisions.tolist()}")
+        print(f"{'='*60}\n")
+    else:
+        print(f"\nUncertainty-weighted MTL: DISABLED (using fixed task weights)")
     
     # Initialize optimizer (unless provided)
     # Include uncertainty_mtl parameters if using learnable task weights

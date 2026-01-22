@@ -807,13 +807,37 @@ def main():
             config["batch_size_dmg"] = batch_size
             print(f"  [Memory optimization] Batch size reduced to {batch_size} for EfficientNet-B4 + FPN")
     
-    # Apply loss type override
+    # Apply loss type override with config validation warnings
+    original_loss_lc = config.get("loss_type_lc", "ce_dice")
+    original_loss_dmg = config.get("loss_type_dmg", "ce_dice_focal")
+    
     if args.loss:
         config["loss_type_lc"] = args.loss
         config["loss_type_dmg"] = args.loss
+        print(f"\n[Config Override] --loss={args.loss} overrides loss_type_lc and loss_type_dmg")
     elif config.get("use_advanced_losses", False):
         config["loss_type_lc"] = "advanced"
         config["loss_type_dmg"] = "advanced"
+        
+        # Print warning about config contradiction
+        print(f"\n{'='*70}")
+        print(f"CONFIG VALIDATION WARNING: use_advanced_losses=True")
+        print(f"{'='*70}")
+        print(f"  The config has use_advanced_losses=True, which OVERRIDES:")
+        print(f"    - loss_type_lc: '{original_loss_lc}' -> 'advanced'")
+        print(f"    - loss_type_dmg: '{original_loss_dmg}' -> 'advanced'")
+        print(f"")
+        print(f"  IMPORTANT: AdvancedLoss (UnifiedFocal + TopKDice + Lovasz) does NOT use")
+        print(f"  CE class weights! If dg_use_class_weights=True or xbd_use_class_weights=True,")
+        print(f"  those weights will be IGNORED.")
+        print(f"")
+        print(f"  To use CE+Dice with class weights, set:")
+        print(f"    use_advanced_losses: false")
+        print(f"    loss_type_lc: 'ce_dice'")
+        print(f"    loss_type_dmg: 'ce_dice_focal'")
+        print(f"")
+        print(f"  Or override via CLI: --loss ce_dice")
+        print(f"{'='*70}\n")
     
     # Apply feature flag overrides
     if args.no_uncertainty_mtl:
@@ -943,11 +967,39 @@ def main():
     }
     resume_step_state = None  # For mid-epoch resumption
 
-    # Check for step checkpoint first (for power outage recovery)
-    if args.step_checkpoint:
-        step_checkpoint_path = checkpoint_dir / "checkpoints" / "step_checkpoint.pth"
-        if step_checkpoint_path.exists():
-            print(f"\n[Step Checkpoint Recovery] Found step checkpoint: {step_checkpoint_path}")
+    # AUTO-DETECT step checkpoint for power outage recovery
+    # This happens BEFORE any explicit resume logic
+    step_checkpoint_path = checkpoint_dir / "checkpoints" / "step_checkpoint.pth"
+    if step_checkpoint_path.exists():
+        # Check if step checkpoint is newer than latest.pth
+        latest_checkpoint_path = checkpoint_dir / "checkpoints" / "latest.pth"
+        step_mtime = step_checkpoint_path.stat().st_mtime
+        latest_mtime = latest_checkpoint_path.stat().st_mtime if latest_checkpoint_path.exists() else 0
+        
+        print(f"\n{'='*60}")
+        print(f"STEP CHECKPOINT DETECTED")
+        print(f"{'='*60}")
+        print(f"  Path: {step_checkpoint_path}")
+        print(f"  Step checkpoint mtime: {datetime.fromtimestamp(step_mtime)}")
+        if latest_checkpoint_path.exists():
+            print(f"  Latest.pth mtime: {datetime.fromtimestamp(latest_mtime)}")
+            if step_mtime > latest_mtime:
+                print(f"  [INFO] Step checkpoint is NEWER than latest.pth")
+            else:
+                print(f"  [INFO] Step checkpoint is OLDER than latest.pth (epoch completed successfully)")
+        
+        # Auto-load step checkpoint if:
+        # 1. --step-checkpoint flag is set, OR
+        # 2. Step checkpoint is newer than latest.pth (indicates interrupted epoch), OR
+        # 3. No explicit --resume or --resume-latest flag is set
+        should_auto_load = (
+            args.step_checkpoint or
+            (step_mtime > latest_mtime) or
+            (not args.resume and not args.resume_latest)
+        )
+        
+        if should_auto_load:
+            print(f"\n  [AUTO-LOADING] Resuming from step checkpoint...")
             resume_step_state = load_step_checkpoint(
                 step_checkpoint_path,
                 model,
@@ -955,10 +1007,12 @@ def main():
                 scheduler,
                 scaler
             )
-            # Don't also load from --resume if we have step checkpoint
-            print("  Will resume from step checkpoint (ignoring --resume if provided)")
+            print(f"  Will resume from step checkpoint (ignoring --resume/--resume-latest if provided)")
+        else:
+            print(f"  [SKIPPING] Step checkpoint exists but explicit --resume/--resume-latest takes precedence")
+        print(f"{'='*60}\n")
 
-    # Load from latest checkpoint if requested (and no step checkpoint found)
+    # Load from latest checkpoint if requested (and no step checkpoint loaded)
     if args.resume_latest and resume_step_state is None:
         latest_path = resolve_latest_checkpoint(
             checkpoints_base,

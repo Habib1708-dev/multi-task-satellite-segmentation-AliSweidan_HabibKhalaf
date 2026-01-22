@@ -98,7 +98,7 @@ advanced_losses:
 
   # TopKDiceLoss parameters
   use_topk_dice: true
-  topk_k: 0.3                  # Top 30% hardest pixels
+  topk_k: 0.25                 # Top 25% hardest pixels (more conservative)
   topk_dice_weight: 0.5        # Weight in combined loss
 
   # LovászSoftmaxLoss parameters
@@ -198,6 +198,27 @@ dg_weight_scheme: "log_inv"      # Options: "log_inv" or "inv_norm"
 dg_weight_k: 1.02                # Parameter for log_inv scheme
 
 # ============================================================================
+# xBD CLASS WEIGHTING CONFIGURATION
+# ============================================================================
+
+# xBD class percentages (from dataset statistics)
+# Classes: 0=Background, 1=No Damage, 2=Minor, 3=Major, 4=Destroyed
+xbd_class_percentages:
+  0: 96.69  # Background
+  1: 2.53   # No Damage
+  2: 0.29   # Minor Damage
+  3: 0.30   # Major Damage
+  4: 0.19   # Destroyed
+
+# Class weighting for xBD CrossEntropyLoss
+xbd_use_class_weights: true
+xbd_weight_scheme: "log_inv"      # Options: "log_inv" or "inv_norm"
+xbd_weight_k: 1.02                # Parameter for log_inv scheme
+xbd_weight_clip: 5.0              # Max class weight cap
+xbd_use_focal_alpha: false        # Optional: use class weights as focal alpha
+xbd_label_smoothing: 0.1          # Keep label smoothing for stability
+
+# ============================================================================
 # CURRICULUM TRAINING CONFIGURATION
 # ============================================================================
 
@@ -216,7 +237,7 @@ save_combined_during_warmup: false # Save combined checkpoint during warm-up (de
 
 optimizer:
   type: "adamw"            # Options: "adamw", "adam", "sgd"
-  lr: 3e-4                # Learning rate
+  lr: 5e-5                # Learning rate (reduced from 3e-4 for stability with advanced losses)
   weight_decay: 1e-4      # Weight decay
   adamw_betas: [0.9, 0.999]  # Adam/AdamW beta parameters
   adamw_eps: 1.0e-8       # Adam/AdamW epsilon
@@ -236,7 +257,7 @@ lr_scheduler:
   cosine_eta_min: 1.0e-6  # Minimum learning rate
 
   # Warmup parameters (applies to all scheduler types)
-  warmup_epochs: 5        # Number of warmup epochs (linear warmup from warmup_start_lr to lr)
+  warmup_epochs: 2        # Number of warmup epochs (linear warmup from warmup_start_lr to lr) - Reduced for 10 epoch training
   warmup_start_lr: 1.0e-6 # Starting learning rate for warmup
 
   # ReduceLROnPlateau parameters (type="plateau")
@@ -287,6 +308,7 @@ logging:
   log_dir: "runs/"        # Directory for logs (relative to project root)
   log_images_every_n_epochs: 5  # Log sample predictions every N epochs (0 to disable)
   log_gradients: false    # Log gradient histograms (can slow down training)
+  log_per_class_metrics: true  # Log per-class IoU/Dice for validation
 
 # ============================================================================
 # TEST-TIME AUGMENTATION (TTA) CONFIGURATION
@@ -312,6 +334,57 @@ ohem:
   temperature: 1.0            # Hardness preference (higher = more focus on hard examples)
   warmup_batches: 100         # Uniform sampling before OHEM kicks in
   eps: 0.1                    # Small constant to avoid zero probability
+
+# ============================================================================
+# DENSITY-AWARE RARE CLASS SAMPLING
+# ============================================================================
+
+rare_sampling:
+  enabled: true
+  enable_dg: true
+  enable_xbd: true
+  override_xbd_bucket: true        # Use rare sampling instead of bucket sampler
+
+  # Rare class ids for density-aware sampling
+  rare_class_ids_dg: [2, 4, 5]     # Rangeland, Water, Barren are rare in DeepGlobe
+  rare_class_ids_xbd: [2, 3, 4]    # Minor/Major/Destroyed are rare in xBD
+
+  # Density buckets (rare pixel % in tile)
+  density_buckets:
+    - name: "background"
+      min_pct: 0.0
+      max_pct: 0.0
+      weight: 1.0
+    - name: "very_low"
+      min_pct: 0.0
+      max_pct: 0.1
+      weight: 1.5
+    - name: "low"
+      min_pct: 0.1
+      max_pct: 1.0
+      weight: 2.5
+    - name: "medium"
+      min_pct: 1.0
+      max_pct: 5.0
+      weight: 4.0
+    - name: "high"
+      min_pct: 5.0
+      max_pct: null
+      weight: 6.0
+
+  # Safety caps and normalization
+  min_weight: 1.0
+  max_weight: 6.0
+  normalize_weights: true
+
+  # Blend weights for sampling mixture (rare + OHEM + random)
+  blend_weights:
+    rare: 0.5
+    ohem: 0.3
+    random: 0.2
+
+  # OHEM is fine-tuning: skip OHEM during warmup
+  disable_ohem_during_warmup: true
 
 # ============================================================================
 # TRAINING EPOCHS CONFIGURATION

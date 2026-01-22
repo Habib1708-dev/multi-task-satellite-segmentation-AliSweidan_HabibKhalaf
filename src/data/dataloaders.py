@@ -15,6 +15,12 @@ from .indexing.splits import get_deepglobe_split, get_xbd_split
 from .sampling.sampling import parse_pixel_distribution, get_xbd_bucket
 from .sampling.bucket_sampler import BucketBatchSampler
 from .sampling.ohem_sampler import OHEMBatchSampler
+from .sampling.rare_class_sampler import (
+    compute_density_weights,
+    blend_probabilities,
+    normalize_probs,
+    WeightedBatchSampler
+)
 
 
 def worker_init_fn(worker_id: int, seed: int):
@@ -52,7 +58,8 @@ def create_dataloaders(
     deepglobe_metadata_path: Optional[Path] = None,
     xbd_metadata_path: Optional[Path] = None,
     seed: Optional[int] = None,
-    ohem_config: Optional[Dict] = None
+    ohem_config: Optional[Dict] = None,
+    rare_sampling_config: Optional[Dict] = None
 ) -> Tuple[DataLoader, DataLoader, DataLoader, DataLoader]:
     """Create DataLoaders for multi-task training.
     
@@ -71,6 +78,17 @@ def create_dataloaders(
             - temperature: float - Hardness preference
             - warmup_batches: int - Uniform sampling before OHEM
             - eps: float - Small constant for probabilities
+        rare_sampling_config: Optional rare sampling configuration dict with keys:
+            - enabled: bool - Enable density-aware rare sampling
+            - enable_dg: bool - Apply to DeepGlobe train
+            - enable_xbd: bool - Apply to xBD train
+            - override_xbd_bucket: bool - Override xBD bucket sampling
+            - rare_class_ids_dg: list[int]
+            - rare_class_ids_xbd: list[int]
+            - density_buckets: list[dict] with name/min_pct/max_pct/weight
+            - min_weight, max_weight, normalize_weights
+            - blend_weights: dict with rare/ohem/random
+            - disable_ohem_during_warmup: bool
     
     Returns:
         Tuple of (dg_train, dg_val, xbd_train, xbd_val) DataLoaders
@@ -273,6 +291,54 @@ def create_dataloaders(
     
     # Check if OHEM is enabled
     use_ohem = ohem_config and ohem_config.get("enabled", False)
+
+    # Check if density-aware rare sampling is enabled
+    rare_sampling_config = rare_sampling_config or {}
+    rare_sampling_enabled = rare_sampling_config.get("enabled", False)
+    rare_enable_dg = rare_sampling_config.get("enable_dg", True)
+    rare_enable_xbd = rare_sampling_config.get("enable_xbd", True)
+    override_xbd_bucket = rare_sampling_config.get("override_xbd_bucket", True)
+    density_buckets = rare_sampling_config.get("density_buckets", [])
+    min_weight = rare_sampling_config.get("min_weight", 1.0)
+    max_weight = rare_sampling_config.get("max_weight", 6.0)
+    normalize_weights = rare_sampling_config.get("normalize_weights", True)
+    blend_weights = rare_sampling_config.get("blend_weights", {"rare": 0.5, "ohem": 0.3, "random": 0.2})
+    disable_ohem_during_warmup = rare_sampling_config.get("disable_ohem_during_warmup", True)
+
+    # Precompute density-aware weights for DG and xBD
+    dg_rare_probs = None
+    xbd_rare_probs = None
+    if rare_sampling_enabled and density_buckets:
+        if rare_enable_dg:
+            dg_rare_ids = rare_sampling_config.get("rare_class_ids_dg", [])
+            dg_weights, dg_bucket_counts = compute_density_weights(
+                dg_train_df["pixel_distribution"].tolist(),
+                dg_rare_ids,
+                density_buckets,
+                min_weight=min_weight,
+                max_weight=max_weight,
+                normalize=normalize_weights
+            )
+            if dg_weights.size > 0:
+                dg_rare_probs = normalize_probs(dg_weights)
+            print("\n[DG Density-Aware Sampling]")
+            print(f"  Rare class ids: {dg_rare_ids}")
+            print(f"  Bucket counts: {dg_bucket_counts}")
+        if rare_enable_xbd:
+            xbd_rare_ids = rare_sampling_config.get("rare_class_ids_xbd", [])
+            xbd_weights, xbd_bucket_counts = compute_density_weights(
+                xbd_train_df["pixel_distribution"].tolist(),
+                xbd_rare_ids,
+                density_buckets,
+                min_weight=min_weight,
+                max_weight=max_weight,
+                normalize=normalize_weights
+            )
+            if xbd_weights.size > 0:
+                xbd_rare_probs = normalize_probs(xbd_weights)
+            print("\n[xBD Density-Aware Sampling]")
+            print(f"  Rare class ids: {xbd_rare_ids}")
+            print(f"  Bucket counts: {xbd_bucket_counts}")
     
     # Create DataLoaders
     if use_ohem:
@@ -293,7 +359,10 @@ def create_dataloaders(
             warmup_batches=ohem_config.get("warmup_batches", 100),
             eps=ohem_config.get("eps", 0.1),
             prob_update_frequency=ohem_config.get("prob_update_frequency", None),  # None = adaptive
-            seed=seed
+            seed=seed,
+            external_probs=dg_rare_probs if rare_sampling_enabled and rare_enable_dg else None,
+            blend_weights=blend_weights if rare_sampling_enabled and rare_enable_dg else None,
+            disable_ohem_during_warmup=disable_ohem_during_warmup
         )
         
         xbd_ohem_sampler = OHEMBatchSampler(
@@ -304,7 +373,10 @@ def create_dataloaders(
             warmup_batches=ohem_config.get("warmup_batches", 100),
             eps=ohem_config.get("eps", 0.1),
             prob_update_frequency=ohem_config.get("prob_update_frequency", None),  # None = adaptive
-            seed=seed
+            seed=seed,
+            external_probs=xbd_rare_probs if rare_sampling_enabled and rare_enable_xbd else None,
+            blend_weights=blend_weights if rare_sampling_enabled and rare_enable_xbd else None,
+            disable_ohem_during_warmup=disable_ohem_during_warmup
         )
         
         print(f"  DeepGlobe OHEM: {dg_steps} steps/epoch, warmup={ohem_config.get('warmup_batches', 100)} batches")
@@ -327,17 +399,42 @@ def create_dataloaders(
         dg_train.ohem_sampler = dg_ohem_sampler
     else:
         # Standard dataloader
-        dg_train = DataLoader(
-            dg_train_dataset,
-            batch_size=batch_size,
-            shuffle=True,  # DeepGlobe train: shuffle=True
-            num_workers=num_workers,
-            prefetch_factor=prefetch_factor if num_workers > 0 else None,
-            pin_memory=True if torch.cuda.is_available() else False,
-            generator=generator,  # For deterministic shuffling
-            collate_fn=collate_with_indices,  # Custom collate to handle indices
-            worker_init_fn=worker_init
-        )
+        if rare_sampling_enabled and rare_enable_dg and dg_rare_probs is not None:
+            dg_steps = max(1, len(dg_train_dataset) // batch_size)
+            dg_blended_probs = blend_probabilities(
+                dg_rare_probs,
+                {"rare": blend_weights.get("rare", 0.5), "random": blend_weights.get("random", 0.2)},
+                dataset_size=len(dg_train_dataset)
+            )
+            dg_batch_sampler = WeightedBatchSampler(
+                dataset_size=len(dg_train_dataset),
+                batch_size=batch_size,
+                steps_per_epoch=dg_steps,
+                probs=dg_blended_probs,
+                seed=seed
+            )
+            dg_train = DataLoader(
+                dg_train_dataset,
+                batch_sampler=dg_batch_sampler,
+                num_workers=num_workers,
+                prefetch_factor=prefetch_factor if num_workers > 0 else None,
+                pin_memory=True if torch.cuda.is_available() else False,
+                collate_fn=collate_with_indices,
+                worker_init_fn=worker_init
+            )
+            print("  [DG] Using density-aware batch sampler (rare + random blend)")
+        else:
+            dg_train = DataLoader(
+                dg_train_dataset,
+                batch_size=batch_size,
+                shuffle=True,  # DeepGlobe train: shuffle=True
+                num_workers=num_workers,
+                prefetch_factor=prefetch_factor if num_workers > 0 else None,
+                pin_memory=True if torch.cuda.is_available() else False,
+                generator=generator,  # For deterministic shuffling
+                collate_fn=collate_with_indices,  # Custom collate to handle indices
+                worker_init_fn=worker_init
+            )
     
     dg_val = DataLoader(
         dg_val_dataset,
@@ -366,16 +463,41 @@ def create_dataloaders(
         xbd_train.ohem_sampler = xbd_ohem_sampler
         print(f"  [INFO] OHEM overrides bucket sampling for xBD train")
     else:
-        # xBD train with bucket sampling (original behavior)
-        xbd_train = DataLoader(
-            xbd_train_dataset,
-            batch_sampler=xbd_batch_sampler,  # xBD train: BucketBatchSampler
-            num_workers=num_workers,
-            prefetch_factor=prefetch_factor if num_workers > 0 else None,
-            pin_memory=True if torch.cuda.is_available() else False,
-            collate_fn=collate_with_indices,  # Custom collate to handle indices
-            worker_init_fn=worker_init
-        )
+        if rare_sampling_enabled and rare_enable_xbd and xbd_rare_probs is not None and override_xbd_bucket:
+            xbd_steps = max(1, len(xbd_train_dataset) // batch_size)
+            xbd_blended_probs = blend_probabilities(
+                xbd_rare_probs,
+                {"rare": blend_weights.get("rare", 0.5), "random": blend_weights.get("random", 0.2)},
+                dataset_size=len(xbd_train_dataset)
+            )
+            xbd_batch_sampler = WeightedBatchSampler(
+                dataset_size=len(xbd_train_dataset),
+                batch_size=batch_size,
+                steps_per_epoch=xbd_steps,
+                probs=xbd_blended_probs,
+                seed=seed
+            )
+            xbd_train = DataLoader(
+                xbd_train_dataset,
+                batch_sampler=xbd_batch_sampler,
+                num_workers=num_workers,
+                prefetch_factor=prefetch_factor if num_workers > 0 else None,
+                pin_memory=True if torch.cuda.is_available() else False,
+                collate_fn=collate_with_indices,
+                worker_init_fn=worker_init
+            )
+            print("  [xBD] Using density-aware batch sampler (rare + random blend)")
+        else:
+            # xBD train with bucket sampling (original behavior)
+            xbd_train = DataLoader(
+                xbd_train_dataset,
+                batch_sampler=xbd_batch_sampler,  # xBD train: BucketBatchSampler
+                num_workers=num_workers,
+                prefetch_factor=prefetch_factor if num_workers > 0 else None,
+                pin_memory=True if torch.cuda.is_available() else False,
+                collate_fn=collate_with_indices,  # Custom collate to handle indices
+                worker_init_fn=worker_init
+            )
     
     xbd_val = DataLoader(
         xbd_val_dataset,

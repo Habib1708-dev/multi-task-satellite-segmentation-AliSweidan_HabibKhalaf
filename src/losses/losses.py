@@ -172,7 +172,14 @@ class FocalLoss(nn.Module):
         
         # Apply alpha if provided (scalar weight)
         if self.alpha is not None:
-            focal_loss = self.alpha * focal_loss
+            if isinstance(self.alpha, torch.Tensor):
+                alpha_vec = self.alpha.to(logits.device)
+                alpha_vec = alpha_vec.view(-1)
+                # Gather per-pixel alpha weights
+                alpha_per_pixel = alpha_vec[target_for_ce.view(-1)].view_as(target_for_ce)
+                focal_loss = focal_loss * alpha_per_pixel
+            else:
+                focal_loss = self.alpha * focal_loss
         
         # Mask out ignore_index pixels and compute mean over valid pixels only
         focal_loss = focal_loss * valid_mask.float()  # [B, H, W]
@@ -238,6 +245,41 @@ def compute_dg_class_weights(
     # Set weight[6] = 0.0 (ignore_index, won't affect loss)
     weights[6] = 0.0
     
+    return weights
+
+
+def compute_xbd_class_weights(
+    class_percentages: Dict[int, float],
+    scheme: str = "log_inv",
+    k: float = 1.02,
+    max_weight: float = 5.0,
+    device: Optional[torch.device] = None
+) -> torch.Tensor:
+    """Compute xBD class weights from class percentages (classes 0-4)."""
+    num_classes = 5
+    weights = torch.zeros(num_classes, dtype=torch.float32, device=device)
+
+    p_values = []
+    eps = 1e-6
+    for c in range(num_classes):
+        p_c = class_percentages.get(c, 0.0) / 100.0
+        p_c = max(p_c, eps)
+        p_values.append(p_c)
+
+    if scheme == "log_inv":
+        raw_weights = [1.0 / math.log(k + p_c) for p_c in p_values]
+    elif scheme == "inv_norm":
+        raw_weights = [1.0 / (p_c + eps) for p_c in p_values]
+    else:
+        raise ValueError(f"Unknown weight scheme: {scheme}")
+
+    raw_weights = [min(w, max_weight) for w in raw_weights]
+    mean_weight = sum(raw_weights) / len(raw_weights)
+    normalized_weights = [w / mean_weight for w in raw_weights]
+
+    for c in range(num_classes):
+        weights[c] = float(normalized_weights[c])
+
     return weights
 
 
@@ -366,7 +408,9 @@ class XBDLoss(nn.Module):
         use_focal: bool = True,
         focal_weight: float = 0.5,
         focal_gamma: float = 2.0,
-        focal_alpha: float = None
+        focal_alpha: float = None,
+        class_weights: Optional[torch.Tensor] = None,
+        label_smoothing: float = 0.1
     ):
         """Initialize XBDLoss.
 
@@ -383,10 +427,18 @@ class XBDLoss(nn.Module):
         self.dice_weight = dice_weight
         self.use_focal = use_focal
         self.focal_weight = focal_weight
+        self.label_smoothing = label_smoothing
 
-        # Initialize loss components
-        # Label smoothing helps prevent extreme logits and improves numerical stability
-        self.ce_loss = nn.CrossEntropyLoss(label_smoothing=0.1)
+        if class_weights is not None:
+            if not isinstance(class_weights, torch.Tensor):
+                raise TypeError(f"class_weights must be a torch.Tensor, got {type(class_weights)}")
+            if class_weights.dim() != 1 or class_weights.shape[0] != 5:
+                raise ValueError(f"class_weights must be shape [5], got {class_weights.shape}")
+            self.register_buffer("ce_weight", class_weights)
+        else:
+            self.ce_weight = None
+
+        # Initialize loss components (CE computed in forward for weight support)
 
         if self.use_dice:
             # Use larger smooth value (1e-4) for AMP float16 compatibility
@@ -405,7 +457,12 @@ class XBDLoss(nn.Module):
         Returns:
             Scalar loss tensor
         """
-        ce_loss = self.ce_loss(logits, target)
+        ce_loss = F.cross_entropy(
+            logits,
+            target,
+            weight=self.ce_weight,
+            label_smoothing=self.label_smoothing
+        )
         # Clamp CE loss to prevent Inf/NaN with AMP float16
         ce_loss = ce_loss.clamp(max=100.0)
         loss = ce_loss
@@ -890,6 +947,15 @@ def create_loss_function(
         ignore_index = None  # xBD has no ignore class
         num_classes = 5
         dg_class_weights = None
+        xbd_class_weights = None
+        if config.get("xbd_use_class_weights", False):
+            xbd_class_weights = compute_xbd_class_weights(
+                config.get("xbd_class_percentages", {}),
+                scheme=config.get("xbd_weight_scheme", "log_inv"),
+                k=config.get("xbd_weight_k", 1.02),
+                max_weight=config.get("xbd_weight_clip", 5.0),
+                device=device
+            )
     else:
         raise ValueError(f"Unknown task: {task}. Expected 'deepglobe' or 'xbd'.")
 
@@ -911,7 +977,9 @@ def create_loss_function(
                 use_dice=True,
                 dice_weight=config.get("dice_weight", 0.5),
                 use_focal=False,
-                focal_weight=0.0
+                focal_weight=0.0,
+                class_weights=xbd_class_weights,
+                label_smoothing=config.get("xbd_label_smoothing", 0.1)
             )
 
     elif loss_type == "ce_dice_focal":
@@ -934,7 +1002,11 @@ def create_loss_function(
                 use_focal=True,
                 focal_weight=0.5,
                 focal_gamma=config.get("focal_gamma", 2.0),
-                focal_alpha=config.get("focal_alpha", None)
+                focal_alpha=(
+                    xbd_class_weights if config.get("xbd_use_focal_alpha", False) else config.get("focal_alpha", None)
+                ),
+                class_weights=xbd_class_weights,
+                label_smoothing=config.get("xbd_label_smoothing", 0.1)
             )
 
     elif loss_type == "advanced":

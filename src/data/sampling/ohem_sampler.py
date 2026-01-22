@@ -62,7 +62,10 @@ class OHEMBatchSampler(Sampler):
         eps: float = 0.1,
         warmup_batches: int = 100,
         prob_update_frequency: Optional[int] = None,
-        seed: Optional[int] = None
+        seed: Optional[int] = None,
+        external_probs: Optional[np.ndarray] = None,
+        blend_weights: Optional[Dict[str, float]] = None,
+        disable_ohem_during_warmup: bool = True
     ):
         self.dataset_size = dataset_size
         self.batch_size = batch_size
@@ -102,8 +105,77 @@ class OHEMBatchSampler(Sampler):
         if seed is not None:
             random.seed(seed)
 
+        # Optional external probabilities (e.g., density-aware sampling)
+        self.external_probs: Optional[np.ndarray] = None
+        if external_probs is not None:
+            ext = np.asarray(external_probs, dtype=np.float64)
+            if ext.shape[0] != self.dataset_size:
+                raise ValueError(
+                    f"external_probs length {ext.shape[0]} != dataset_size {self.dataset_size}"
+                )
+            self.external_probs = ext / max(ext.sum(), 1e-12)
+
+        # Blending weights for probability mixture
+        # Keys: 'rare', 'ohem', 'random'
+        if blend_weights is None:
+            blend_weights = {"rare": 0.0, "ohem": 1.0, "random": 0.0}
+        self.blend_weights = {
+            "rare": float(blend_weights.get("rare", 0.0)),
+            "ohem": float(blend_weights.get("ohem", 1.0)),
+            "random": float(blend_weights.get("random", 0.0)),
+        }
+        self.disable_ohem_during_warmup = disable_ohem_during_warmup
+
         # Sample indices for current epoch
         self._sample_indices: List[int] = []
+
+    def set_external_probs(self, external_probs: Optional[np.ndarray]):
+        """Update external probability vector (normalized)."""
+        if external_probs is None:
+            self.external_probs = None
+            return
+        ext = np.asarray(external_probs, dtype=np.float64)
+        if ext.shape[0] != self.dataset_size:
+            raise ValueError(
+                f"external_probs length {ext.shape[0]} != dataset_size {self.dataset_size}"
+            )
+        total = max(ext.sum(), 1e-12)
+        self.external_probs = ext / total
+
+    def _normalize_probs(self, probs: np.ndarray) -> np.ndarray:
+        total = probs.sum()
+        if total <= 1e-12:
+            return np.ones_like(probs, dtype=np.float64) / max(1, probs.size)
+        return probs / total
+
+    def _blend_probabilities(
+        self,
+        ohem_probs: Optional[np.ndarray],
+        use_ohem: bool
+    ) -> np.ndarray:
+        """Blend OHEM, external rare, and uniform sampling probabilities."""
+        random_probs = np.ones(self.dataset_size, dtype=np.float64) / max(1, self.dataset_size)
+
+        rare_weight = float(self.blend_weights.get("rare", 0.0))
+        ohem_weight = float(self.blend_weights.get("ohem", 1.0))
+        random_weight = float(self.blend_weights.get("random", 0.0))
+
+        if not use_ohem:
+            ohem_weight = 0.0
+
+        total = rare_weight + ohem_weight + random_weight
+        if total <= 0:
+            return random_probs
+
+        rare_probs = self.external_probs if self.external_probs is not None else random_probs
+        ohem_probs = ohem_probs if ohem_probs is not None else random_probs
+
+        blended = (
+            rare_weight * self._normalize_probs(rare_probs) +
+            ohem_weight * self._normalize_probs(ohem_probs) +
+            random_weight * random_probs
+        )
+        return self._normalize_probs(blended)
 
     def update_losses(self, indices: List[int], losses: List[float]):
         """Update loss history for specific samples.
@@ -157,11 +229,14 @@ class OHEMBatchSampler(Sampler):
             self.batch_count += 1
 
             if self.batch_count <= self.warmup_batches:
-                # Uniform sampling during warmup
+                # Use rare/random sampling during warmup, skip OHEM if requested
+                use_ohem = not self.disable_ohem_during_warmup
+                probs = self._blend_probabilities(ohem_probs=None, use_ohem=use_ohem)
                 batch_indices = self.rng.choice(
                     self.dataset_size,
                     size=self.batch_size,
-                    replace=False if self.batch_size <= self.dataset_size else True
+                    replace=False if self.batch_size <= self.dataset_size else True,
+                    p=probs
                 ).tolist()
             else:
                 # OHEM sampling based on loss history
@@ -188,13 +263,17 @@ class OHEMBatchSampler(Sampler):
                               f"at batch {batch_idx} (batches_since_update={batches_since_update}, "
                               f"freq={self.prob_update_frequency})")
 
-                # Use cached probabilities
+                # Use cached probabilities (optionally blended with rare/random)
                 replace = self.batch_size > self.dataset_size
+                blended_probs = self._blend_probabilities(
+                    ohem_probs=self._cached_probs,
+                    use_ohem=True
+                )
                 batch_indices = self.rng.choice(
                     self.dataset_size,
                     size=self.batch_size,
                     replace=replace,
-                    p=self._cached_probs
+                    p=blended_probs
                 ).tolist()
 
             yield batch_indices
