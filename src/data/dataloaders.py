@@ -2,6 +2,7 @@
 """DataLoader setup for multi-task training."""
 
 import random
+import functools
 import numpy as np
 import torch
 import pandas as pd
@@ -47,6 +48,7 @@ def collate_with_indices(batch):
 def create_dataloaders(
     batch_size: int = 8,
     num_workers: int = 4,
+    prefetch_factor: int = 2,
     deepglobe_metadata_path: Optional[Path] = None,
     xbd_metadata_path: Optional[Path] = None,
     seed: Optional[int] = None,
@@ -57,6 +59,7 @@ def create_dataloaders(
     Args:
         batch_size: Batch size for all loaders
         num_workers: Number of worker processes
+        prefetch_factor: Number of batches each worker prefetches (default: 2)
         deepglobe_metadata_path: Optional path to DeepGlobe metadata CSV
         xbd_metadata_path: Optional path to xBD metadata CSV
         seed: Random seed for reproducibility. If None, no deterministic seeding.
@@ -83,7 +86,8 @@ def create_dataloaders(
         generator = torch.Generator()
         generator.manual_seed(seed)
         # Create worker_init_fn for deterministic workers
-        worker_init = lambda wid: worker_init_fn(wid, seed)
+        # Use functools.partial instead of lambda for Windows multiprocessing compatibility
+        worker_init = functools.partial(worker_init_fn, seed=seed)
     else:
         generator = None
         worker_init = None  # No deterministic seeding
@@ -313,6 +317,7 @@ def create_dataloaders(
             dg_train_dataset,
             batch_sampler=dg_ohem_sampler,
             num_workers=num_workers,
+            prefetch_factor=prefetch_factor if num_workers > 0 else None,
             pin_memory=True if torch.cuda.is_available() else False,
             collate_fn=collate_with_indices,  # Custom collate to handle indices
             worker_init_fn=worker_init
@@ -327,6 +332,7 @@ def create_dataloaders(
             batch_size=batch_size,
             shuffle=True,  # DeepGlobe train: shuffle=True
             num_workers=num_workers,
+            prefetch_factor=prefetch_factor if num_workers > 0 else None,
             pin_memory=True if torch.cuda.is_available() else False,
             generator=generator,  # For deterministic shuffling
             collate_fn=collate_with_indices,  # Custom collate to handle indices
@@ -338,6 +344,7 @@ def create_dataloaders(
         batch_size=batch_size,
         shuffle=False,  # Val loaders: sequential
         num_workers=num_workers,
+        prefetch_factor=prefetch_factor if num_workers > 0 else None,
         pin_memory=True if torch.cuda.is_available() else False,
         collate_fn=collate_with_indices,  # Custom collate to handle indices
         worker_init_fn=worker_init
@@ -349,6 +356,7 @@ def create_dataloaders(
             xbd_train_dataset,
             batch_sampler=xbd_ohem_sampler,  # xBD train: OHEM sampler
             num_workers=num_workers,
+            prefetch_factor=prefetch_factor if num_workers > 0 else None,
             pin_memory=True if torch.cuda.is_available() else False,
             collate_fn=collate_with_indices,  # Custom collate to handle indices
             worker_init_fn=worker_init
@@ -363,6 +371,7 @@ def create_dataloaders(
             xbd_train_dataset,
             batch_sampler=xbd_batch_sampler,  # xBD train: BucketBatchSampler
             num_workers=num_workers,
+            prefetch_factor=prefetch_factor if num_workers > 0 else None,
             pin_memory=True if torch.cuda.is_available() else False,
             collate_fn=collate_with_indices,  # Custom collate to handle indices
             worker_init_fn=worker_init
@@ -373,6 +382,7 @@ def create_dataloaders(
         batch_size=batch_size,
         shuffle=False,  # Val loaders: sequential
         num_workers=num_workers,
+        prefetch_factor=prefetch_factor if num_workers > 0 else None,
         pin_memory=True if torch.cuda.is_available() else False,
         collate_fn=collate_with_indices,  # Custom collate to handle indices
         worker_init_fn=worker_init

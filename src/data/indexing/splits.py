@@ -21,6 +21,85 @@ project_root = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 
+def normalize_path(path_str: str, project_root: Path = None) -> Path:
+    """
+    Normalize file paths from CSV metadata.
+    
+    Converts absolute paths from old locations to relative paths based on current project root.
+    Handles paths like:
+    - Absolute: C:/Users/Habib/ML&AI/multi-task-satellite-segmentation/data/processed/...
+    - Relative: data/processed/...
+    
+    Args:
+        path_str: Path string from CSV (can be absolute or relative)
+        project_root: Project root directory. If None, uses current project_root.
+        
+    Returns:
+        Path object (relative to project_root if absolute, or as-is if already relative)
+    """
+    if project_root is None:
+        project_root = Path(__file__).parent.parent.parent.parent
+    
+    path = Path(path_str)
+    
+    # If path is absolute, try to extract relative part
+    if path.is_absolute():
+        # Try to find "data" in the path and extract everything from there
+        path_parts = path.parts
+        try:
+            # Find index of "data" in path parts
+            data_idx = path_parts.index('data')
+            # Reconstruct relative path from "data" onwards
+            relative_parts = path_parts[data_idx:]
+            normalized = project_root / Path(*relative_parts)
+            return normalized
+        except ValueError:
+            # "data" not found in path, try to match common patterns
+            # Look for patterns like: .../multi-task-satellite-segmentation/data/...
+            path_str_lower = str(path).lower().replace('\\', '/')
+            if '/data/' in path_str_lower:
+                # Extract everything after /data/
+                data_part = path_str_lower.split('/data/')[1]
+                normalized = project_root / 'data' / data_part
+                return normalized
+            # If we can't normalize, return as-is (will fail later if path doesn't exist)
+            return path
+    else:
+        # Already relative, make it relative to project root
+        return project_root / path
+
+
+def normalize_dataframe_paths(df: pd.DataFrame, project_root: Path = None) -> pd.DataFrame:
+    """
+    Normalize all file paths in a metadata DataFrame.
+    
+    Args:
+        df: DataFrame with 'file_path' and 'mask_path' columns
+        project_root: Project root directory. If None, uses current project_root.
+        
+    Returns:
+        DataFrame with normalized paths
+    """
+    if project_root is None:
+        project_root = Path(__file__).parent.parent.parent.parent
+    
+    df = df.copy()
+    
+    # Normalize file_path column
+    if 'file_path' in df.columns:
+        df['file_path'] = df['file_path'].apply(
+            lambda x: str(normalize_path(x, project_root))
+        )
+    
+    # Normalize mask_path column
+    if 'mask_path' in df.columns:
+        df['mask_path'] = df['mask_path'].apply(
+            lambda x: str(normalize_path(x, project_root))
+        )
+    
+    return df
+
+
 def load_deepglobe_metadata(metadata_path: Optional[str] = None) -> pd.DataFrame:
     """
     Load DeepGlobe metadata CSV.
@@ -44,6 +123,9 @@ def load_deepglobe_metadata(metadata_path: Optional[str] = None) -> pd.DataFrame
     # Filter for DeepGlobe only
     df = df[df['dataset_origin'] == 'DeepGlobe']
     
+    # Normalize paths (convert absolute paths from old locations to relative paths)
+    df = normalize_dataframe_paths(df, project_root)
+    
     return df
 
 
@@ -66,6 +148,9 @@ def load_xbd_metadata(metadata_path: Optional[str] = None) -> pd.DataFrame:
         raise FileNotFoundError(f"xBD metadata not found: {metadata_path}")
     
     df = pd.read_csv(metadata_path)
+    
+    # Normalize paths (convert absolute paths from old locations to relative paths)
+    df = normalize_dataframe_paths(df, project_root)
     
     return df
 

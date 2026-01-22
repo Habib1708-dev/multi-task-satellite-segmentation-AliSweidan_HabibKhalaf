@@ -14,6 +14,7 @@ Features:
 
 import argparse
 import json
+import shutil
 import torch
 from pathlib import Path
 from datetime import datetime
@@ -252,7 +253,7 @@ def load_config(custom_config_path: Optional[str] = None) -> Dict[str, Any]:
 
 def setup_checkpoint_dir(run_name: str, base_dir: str = "checkpoints") -> Path:
     """
-    Create timestamped checkpoint directory.
+    Create (or reset) checkpoint directory.
     
     Args:
         run_name: Base name for the run
@@ -261,8 +262,17 @@ def setup_checkpoint_dir(run_name: str, base_dir: str = "checkpoints") -> Path:
     Returns:
         Path to checkpoint directory
     """
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    checkpoint_dir = Path(base_dir) / f"{run_name}_{timestamp}"
+    base_dir_path = Path(base_dir)
+    base_dir_path.mkdir(parents=True, exist_ok=True)
+
+    # Remove older timestamped runs to keep only the latest run directory.
+    for old_dir in base_dir_path.glob(f"{run_name}_*"):
+        if old_dir.is_dir():
+            shutil.rmtree(old_dir, ignore_errors=True)
+
+    checkpoint_dir = base_dir_path / run_name
+    if checkpoint_dir.exists():
+        shutil.rmtree(checkpoint_dir, ignore_errors=True)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     
     # Create subdirectories
@@ -759,7 +769,8 @@ def main():
     
     # Create optimizer
     print("\nCreating optimizer...")
-    optimizer = create_optimizer(model, config)
+    extra_params = list(uncertainty_mtl.parameters()) if uncertainty_mtl is not None else None
+    optimizer = create_optimizer(model, config, extra_params=extra_params)
     
     # Create learning rate scheduler
     print(f"\nCreating LR scheduler for {args.epochs} epochs...")
@@ -851,6 +862,7 @@ def main():
             dg_val=dg_val,
             xbd_train=xbd_train,
             xbd_val=xbd_val,
+            optimizer=optimizer,
             num_epochs=args.epochs,
             device=device,
             checkpoint_dir=checkpoint_dir / "checkpoints",
@@ -872,6 +884,7 @@ def main():
             max_val_steps=args.max_val_steps,
             config=config,
             uncertainty_mtl=uncertainty_mtl,
+            scaler=scaler,
             step_checkpoint_enabled=args.step_checkpoint,
             step_checkpoint_interval=args.step_checkpoint_interval,
             resume_step_state=resume_step_state,

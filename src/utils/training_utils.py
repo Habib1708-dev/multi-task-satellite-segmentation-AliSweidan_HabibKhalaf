@@ -8,6 +8,7 @@ Training utilities including:
 
 import torch
 import torch.nn as nn
+from itertools import chain
 from torch.optim import Optimizer, AdamW, Adam, SGD
 from torch.optim.lr_scheduler import (
     CosineAnnealingLR,
@@ -73,7 +74,11 @@ class WarmupScheduler(_LRScheduler):
         super().step(epoch)
 
 
-def create_optimizer(model: nn.Module, config: Dict[str, Any]) -> Optimizer:
+def create_optimizer(
+    model: nn.Module,
+    config: Dict[str, Any],
+    extra_params: Optional[Any] = None
+) -> Optimizer:
     """
     Create optimizer from config
 
@@ -90,11 +95,15 @@ def create_optimizer(model: nn.Module, config: Dict[str, Any]) -> Optimizer:
     lr = opt_config.get("lr", 3e-4)
     weight_decay = opt_config.get("weight_decay", 1e-4)
 
+    params = model.parameters()
+    if extra_params is not None:
+        params = chain(model.parameters(), extra_params)
+
     if opt_type == "adamw":
         betas = tuple(opt_config.get("adamw_betas", [0.9, 0.999]))
         eps = opt_config.get("adamw_eps", 1e-8)
         optimizer = AdamW(
-            model.parameters(),
+            params,
             lr=lr,
             betas=betas,
             eps=eps,
@@ -104,7 +113,7 @@ def create_optimizer(model: nn.Module, config: Dict[str, Any]) -> Optimizer:
         betas = tuple(opt_config.get("adamw_betas", [0.9, 0.999]))
         eps = opt_config.get("adamw_eps", 1e-8)
         optimizer = Adam(
-            model.parameters(),
+            params,
             lr=lr,
             betas=betas,
             eps=eps,
@@ -114,7 +123,7 @@ def create_optimizer(model: nn.Module, config: Dict[str, Any]) -> Optimizer:
         momentum = opt_config.get("sgd_momentum", 0.9)
         nesterov = opt_config.get("sgd_nesterov", True)
         optimizer = SGD(
-            model.parameters(),
+            params,
             lr=lr,
             momentum=momentum,
             weight_decay=weight_decay,

@@ -13,7 +13,7 @@ from typing import Dict, Any, Optional
 
 # Memory thresholds for batch size configuration (in GB)
 GPU_MEMORY_THRESHOLDS = {
-    'high': {'memory_gb': 20, 'batch_size': 24},     # RTX 3090, A100, etc.
+    'high': {'memory_gb': 20, 'batch_size': 18},     # RTX 3090, A100, etc.
     'medium': {'memory_gb': 10, 'batch_size': 16},   # RTX 3080, RTX 4070, etc.
     'low': {'memory_gb': 6, 'batch_size': 8},        # RTX 5060, RTX 3060, etc.
     'minimal': {'memory_gb': 0, 'batch_size': 4},    # Fallback for small GPUs

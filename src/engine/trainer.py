@@ -162,6 +162,18 @@ def train_one_epoch_dg_only(
             torch.cuda.synchronize()
         transfer_time = time.time() - transfer_start
 
+        # Guard against non-finite inputs and invalid mask ids
+        if not torch.isfinite(images).all():
+            print(f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros.")
+            images = torch.nan_to_num(images, nan=0.0, posinf=0.0, neginf=0.0)
+        if masks.is_floating_point() and (not torch.isfinite(masks).all()):
+            print(f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros.")
+            masks = torch.nan_to_num(masks, nan=0.0, posinf=6.0, neginf=0.0)
+        if masks.min() < 0 or masks.max() > 6:
+            print(f"[WARN] DeepGlobe mask out of range at step {actual_step}: "
+                  f"min={masks.min().item()} max={masks.max().item()} (clipping to [0,6])")
+            masks = masks.clamp(min=0, max=6)
+
         optimizer.zero_grad()
 
         # 3. Forward Pass
@@ -170,6 +182,18 @@ def train_one_epoch_dg_only(
             with torch.amp.autocast('cuda'):
                 logits = model.forward('deepglobe', images)
                 loss = dg_loss_fn(logits, masks)
+            # If AMP produced non-finite logits, skip step to avoid fp32 OOM.
+            if not torch.isfinite(logits).all():
+                non_finite_count = (~torch.isfinite(logits)).sum().item()
+                print(f"[WARN] Non-finite DG logits at step {actual_step} "
+                      f"(count={non_finite_count}); skipping step to avoid fp32 OOM.")
+                optimizer.zero_grad(set_to_none=True)
+                if scaler is not None:
+                    scaler.update()
+                del logits, loss
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
         else:
             logits = model.forward('deepglobe', images)
             loss = dg_loss_fn(logits, masks)
@@ -181,6 +205,38 @@ def train_one_epoch_dg_only(
 
         # Check for NaN/Inf (hard error for pilot safety)
         if not torch.isfinite(loss):
+            # Collect detailed diagnostics before failing
+            ignore_pixels = (masks == 6).sum().item()
+            total_pixels = masks.numel()
+            try:
+                mask_min = masks.min().item()
+                mask_max = masks.max().item()
+            except Exception:
+                mask_min = None
+                mask_max = None
+            logits_finite = torch.isfinite(logits).all().item()
+            non_finite_logits = (~torch.isfinite(logits)).sum().item()
+            print("\n[ERROR] Non-finite DeepGlobe loss diagnostics:")
+            print(f"  Step: {actual_step}")
+            print(f"  Loss finite: {torch.isfinite(loss).item()}, Logits finite: {logits_finite}")
+            print(f"  Non-finite logits count: {non_finite_logits}")
+            print(f"  Mask min/max: {mask_min}/{mask_max}")
+            print(f"  Ignore pixels: {ignore_pixels}/{total_pixels} "
+                  f"({100.0 * ignore_pixels / max(1, total_pixels):.2f}%)")
+            if indices is not None:
+                print(f"  Sample indices: {indices[:5]}")
+                dataset = getattr(dg_train, 'dataset', None)
+                if dataset is not None and hasattr(dataset, 'metadata_df'):
+                    try:
+                        rows = dataset.metadata_df.iloc[indices[:5]]
+                        file_paths = rows['file_path'].tolist() if 'file_path' in rows else []
+                        mask_paths = rows['mask_path'].tolist() if 'mask_path' in rows else []
+                        if file_paths:
+                            print(f"  Sample image paths: {file_paths}")
+                        if mask_paths:
+                            print(f"  Sample mask paths: {mask_paths}")
+                    except Exception as e:
+                        print(f"  [WARN] Failed to resolve sample paths: {e}")
             raise RuntimeError(
                 f"Non-finite DeepGlobe loss detected at step {step}: {loss.item()}. "
                 "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
@@ -233,14 +289,17 @@ def train_one_epoch_dg_only(
 
         total_time = time.time() - step_start
 
-        # Print detailed breakdown for every step
-        print(f"\n  [Timing Breakdown] Step {actual_step}:")
-        print(f"    Total: {total_time:.2f}s")
-        print(f"    - Data Loading: {data_time:.2f}s ({data_time/total_time*100:.1f}%)")
-        print(f"    - Data Transfer: {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%)")
-        print(f"    - Forward Pass: {forward_time:.2f}s ({forward_time/total_time*100:.1f}%)")
-        print(f"    - Backward Pass: {backward_time:.2f}s ({backward_time/total_time*100:.1f}%)")
-        print(f"    - OHEM Update: {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)")
+        # Print detailed breakdown on a single updating line
+        timing_line = (
+            f"[Timing] Step {actual_step} | "
+            f"Total {total_time:.2f}s | "
+            f"Data {data_time:.2f}s ({data_time/total_time*100:.1f}%) | "
+            f"Xfer {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%) | "
+            f"Fwd {forward_time:.2f}s ({forward_time/total_time*100:.1f}%) | "
+            f"Bwd {backward_time:.2f}s ({backward_time/total_time*100:.1f}%) | "
+            f"OHEM {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)"
+        )
+        print(f"\r{timing_line}", end="", flush=True)
 
         if torch.cuda.is_available() and total_memory is not None:
             allocated = torch.cuda.memory_allocated() / 1024**3
@@ -355,18 +414,28 @@ def train_one_epoch(
 
     # Progress bar for training steps
     pbar = tqdm(range(remaining_steps), desc="Training", unit="step", ncols=100)
+    # Ensure Stage B timing logs don't overwrite Stage A line
+    print()
 
     for step in pbar:
         # Actual step in epoch (accounting for resumption)
         actual_step = start_step + step
+        step_start = time.time()
+        data_time = 0.0
+        transfer_time = 0.0
+        forward_time = 0.0
+        backward_time = 0.0
+        ohem_time = 0.0
         if actual_step % 2 == 0:
             # Even step: DeepGlobe
+            data_start = time.time()
             try:
                 batch_data = next(dg_iter)
             except StopIteration:
                 dg_iter = iter(dg_train)
                 batch_data = next(dg_iter)
             dg_iter_count += 1
+            data_time = time.time() - data_start
 
             # Handle both (images, masks) and (images, masks, indices) formats
             if len(batch_data) == 3:
@@ -375,8 +444,10 @@ def train_one_epoch(
                 images, masks = batch_data
                 indices = None
 
+            transfer_start = time.time()
             images = images.to(device)
             masks = masks.to(device)
+            transfer_time = time.time() - transfer_start
 
             # Guard against non-finite inputs
             if not torch.isfinite(images).all():
@@ -389,6 +460,7 @@ def train_one_epoch(
             optimizer.zero_grad()
 
             # Forward with optional AMP (PyTorch 2.9+ API)
+            forward_start = time.time()
             if scaler is not None:
                 with torch.amp.autocast('cuda'):
                     logits = model.forward('deepglobe', images)
@@ -416,6 +488,8 @@ def train_one_epoch(
                 else:
                     loss = dg_loss
 
+            forward_time = time.time() - forward_start
+
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
                 raise RuntimeError(
@@ -424,6 +498,7 @@ def train_one_epoch(
                 )
 
             # Backward with optional AMP scaling
+            backward_start = time.time()
             if scaler is not None:
                 scaler.scale(loss).backward()
                 if max_grad_norm is not None:
@@ -436,12 +511,15 @@ def train_one_epoch(
                 if max_grad_norm is not None:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 optimizer.step()
+            backward_time = time.time() - backward_start
 
             dg_losses.append(loss.item())
 
             # Update OHEM sampler with loss feedback
+            ohem_start = time.time()
             if dg_ohem is not None and indices is not None:
                 dg_ohem.update_losses(indices, [loss.item()])
+            ohem_time = time.time() - ohem_start
 
             # Update progress bar with current loss
             avg_dg_loss = sum(dg_losses) / len(dg_losses)
@@ -449,12 +527,14 @@ def train_one_epoch(
 
         else:
             # Odd step: xBD
+            data_start = time.time()
             try:
                 batch_data = next(xbd_iter)
             except StopIteration:
                 xbd_iter = iter(xbd_train)
                 batch_data = next(xbd_iter)
             xbd_iter_count += 1
+            data_time = time.time() - data_start
 
             # Handle both (images, masks) and (images, masks, indices) formats
             if len(batch_data) == 3:
@@ -463,8 +543,10 @@ def train_one_epoch(
                 images, masks = batch_data
                 indices = None
 
+            transfer_start = time.time()
             images = images.to(device)
             masks = masks.to(device)
+            transfer_time = time.time() - transfer_start
 
             # Guard against non-finite inputs
             if not torch.isfinite(images).all():
@@ -477,6 +559,7 @@ def train_one_epoch(
             optimizer.zero_grad()
 
             # Forward with optional AMP (PyTorch 2.9+ API)
+            forward_start = time.time()
             if scaler is not None:
                 with torch.amp.autocast('cuda'):
                     logits = model.forward('xbd', images)
@@ -504,6 +587,8 @@ def train_one_epoch(
                 else:
                     loss = xbd_loss
 
+            forward_time = time.time() - forward_start
+
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
                 raise RuntimeError(
@@ -512,6 +597,7 @@ def train_one_epoch(
                 )
 
             # Backward with optional AMP scaling
+            backward_start = time.time()
             if scaler is not None:
                 scaler.scale(loss).backward()
                 if max_grad_norm is not None:
@@ -524,12 +610,15 @@ def train_one_epoch(
                 if max_grad_norm is not None:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 optimizer.step()
+            backward_time = time.time() - backward_start
 
             xbd_losses.append(loss.item())
 
             # Update OHEM sampler with loss feedback
+            ohem_start = time.time()
             if xbd_ohem is not None and indices is not None:
                 xbd_ohem.update_losses(indices, [loss.item()])
+            ohem_time = time.time() - ohem_start
 
             # Update progress bar with current loss
             avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
@@ -553,7 +642,20 @@ def train_one_epoch(
                 xbd_iter_count=xbd_iter_count,
             )
 
+        total_time = time.time() - step_start
+        timing_line = (
+            f"[Timing-B] Step {actual_step} | "
+            f"Total {total_time:.2f}s | "
+            f"Data {data_time:.2f}s ({data_time/total_time*100:.1f}%) | "
+            f"Xfer {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%) | "
+            f"Fwd {forward_time:.2f}s ({forward_time/total_time*100:.1f}%) | "
+            f"Bwd {backward_time:.2f}s ({backward_time/total_time*100:.1f}%) | "
+            f"OHEM {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)"
+        )
+        print(f"\r{timing_line}", end="", flush=True)
+
     pbar.close()
+    print()
 
     # Get final MTL weights if using uncertainty weighting
     if uncertainty_mtl is not None:
@@ -807,6 +909,7 @@ def train_multi_task(
     dg_val: DataLoader,
     xbd_train: DataLoader,
     xbd_val: DataLoader,
+    optimizer: Optional[torch.optim.Optimizer] = None,
     num_epochs: int,
     device: torch.device,
     checkpoint_dir: Path,
@@ -834,6 +937,8 @@ def train_multi_task(
     xbd_loss_fn: Optional[nn.Module] = None,
     # Uncertainty-weighted MTL
     uncertainty_mtl: Optional[UncertaintyWeightedMTL] = None,
+    # Optional externally created AMP scaler
+    scaler: Optional[Any] = None,
     # Step checkpoint parameters
     step_checkpoint_enabled: bool = False,
     step_checkpoint_interval: int = 50,
@@ -848,6 +953,7 @@ def train_multi_task(
         dg_val: DeepGlobe validation DataLoader
         xbd_train: xBD training DataLoader
         xbd_val: xBD validation DataLoader
+        optimizer: Optional optimizer instance (if provided, used as-is)
         num_epochs: Number of training epochs
         device: Device to train on
         checkpoint_dir: Directory to save checkpoints
@@ -871,6 +977,7 @@ def train_multi_task(
         dg_loss_fn: Pre-created DeepGlobe loss function (overrides config)
         xbd_loss_fn: Pre-created xBD loss function (overrides config)
         uncertainty_mtl: Uncertainty-weighted MTL module for learnable task balancing
+        scaler: Optional AMP GradScaler instance
         step_checkpoint_enabled: Enable step-level checkpointing for power outage recovery
         step_checkpoint_interval: Save step checkpoint every N steps (default: 50)
         resume_step_state: State dict for resuming mid-epoch (from step checkpoint)
@@ -930,21 +1037,22 @@ def train_multi_task(
         uncertainty_mtl = uncertainty_mtl.to(device)
         print(f"Uncertainty-weighted MTL: Enabled (learnable task weights)")
     
-    # Initialize optimizer
+    # Initialize optimizer (unless provided)
     # Include uncertainty_mtl parameters if using learnable task weights
-    if uncertainty_mtl is not None:
-        # Combine model and uncertainty_mtl parameters
-        all_params = list(model.parameters()) + list(uncertainty_mtl.parameters())
-        optimizer = AdamW(all_params, lr=lr, weight_decay=weight_decay)
-        print(f"Optimizer includes {len(list(uncertainty_mtl.parameters()))} uncertainty MTL parameters")
+    if optimizer is None:
+        if uncertainty_mtl is not None:
+            all_params = list(model.parameters()) + list(uncertainty_mtl.parameters())
+            optimizer = AdamW(all_params, lr=lr, weight_decay=weight_decay)
+            print(f"Optimizer includes {len(list(uncertainty_mtl.parameters()))} uncertainty MTL parameters")
+        else:
+            optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     else:
-        optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        print("Using provided optimizer")
 
-    # Initialize GradScaler for AMP (PyTorch 2.9+ API)
-    scaler = None
-    if use_amp:
+    # Initialize GradScaler for AMP (PyTorch 2.9+ API) if not provided
+    if scaler is None and use_amp:
         scaler = torch.amp.GradScaler('cuda')
-        print(f"Mixed Precision (AMP): Enabled")
+        print("Mixed Precision (AMP): Enabled")
 
     # Print gradient clipping status
     if max_grad_norm is not None:

@@ -224,7 +224,7 @@ BASE_CONFIG = {
 
     "optimizer": {
         "type": "adamw",            # Options: "adamw", "adam", "sgd"
-        "lr": 3e-4,                # Learning rate
+        "lr": 5e-5,                # Learning rate (reduced from 3e-4 for stability with advanced losses)
         "weight_decay": 1e-4,      # Weight decay
         "adamw_betas": [0.9, 0.999],  # Adam/AdamW beta parameters
         "adamw_eps": 1e-8,         # Adam/AdamW epsilon
@@ -245,7 +245,7 @@ BASE_CONFIG = {
         "cosine_eta_min": 1e-6,    # Minimum learning rate
 
         # Warmup parameters (applies to all scheduler types)
-        "warmup_epochs": 5,        # Number of warmup epochs (linear warmup from warmup_start_lr to lr)
+        "warmup_epochs": 2,        # Number of warmup epochs (linear warmup from warmup_start_lr to lr) - Reduced for 10 epoch training
         "warmup_start_lr": 1e-6,   # Starting learning rate for warmup
 
         # ReduceLROnPlateau parameters (type="plateau")
