@@ -29,7 +29,12 @@ from src.losses.losses import compute_dg_class_weights, UncertaintyWeightedMTL
 from src.utils.training_utils import create_optimizer, create_scheduler, create_early_stopping
 from src.utils.logger import create_logger
 from src.utils.gpu_utils import get_gpu_config, print_gpu_summary
-from src.utils.plotting import generate_training_plots, extract_tensorboard_scalars
+from src.utils.plotting import (
+    generate_training_plots,
+    extract_tensorboard_scalars,
+    export_training_results_json,
+    filter_latest_run_steps,
+)
 
 
 def parse_args():
@@ -129,6 +134,16 @@ def parse_args():
         help="Path to checkpoint file to resume training"
     )
     parser.add_argument(
+        "--resume-latest",
+        action="store_true",
+        help="Resume from the most recent checkpoint in the run directory"
+    )
+    parser.add_argument(
+        "--show-last-results",
+        action="store_true",
+        help="Print summary of the most recent checkpoint and exit"
+    )
+    parser.add_argument(
         "--checkpoint-dir",
         type=str,
         default="checkpoints",
@@ -188,6 +203,9 @@ def validate_args(args):
         errors.append(f"--warmup-epochs ({args.warmup_epochs}) must be < --epochs ({args.epochs})")
         errors.append("  Hint: For smoke tests with few epochs, try --warmup-epochs 1 or 0")
     
+    if args.resume is not None and args.resume_latest:
+        errors.append("Use only one of --resume or --resume-latest")
+
     if args.resume is not None:
         resume_path = Path(args.resume)
         if not resume_path.exists():
@@ -251,13 +269,18 @@ def load_config(custom_config_path: Optional[str] = None) -> Dict[str, Any]:
     return config
 
 
-def setup_checkpoint_dir(run_name: str, base_dir: str = "checkpoints") -> Path:
+def setup_checkpoint_dir(
+    run_name: str,
+    base_dir: str = "checkpoints",
+    reset: bool = True
+) -> Path:
     """
     Create (or reset) checkpoint directory.
     
     Args:
         run_name: Base name for the run
         base_dir: Base directory for checkpoints
+        reset: If True, remove existing run directory contents
         
     Returns:
         Path to checkpoint directory
@@ -265,13 +288,8 @@ def setup_checkpoint_dir(run_name: str, base_dir: str = "checkpoints") -> Path:
     base_dir_path = Path(base_dir)
     base_dir_path.mkdir(parents=True, exist_ok=True)
 
-    # Remove older timestamped runs to keep only the latest run directory.
-    for old_dir in base_dir_path.glob(f"{run_name}_*"):
-        if old_dir.is_dir():
-            shutil.rmtree(old_dir, ignore_errors=True)
-
     checkpoint_dir = base_dir_path / run_name
-    if checkpoint_dir.exists():
+    if reset and checkpoint_dir.exists():
         shutil.rmtree(checkpoint_dir, ignore_errors=True)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     
@@ -281,6 +299,57 @@ def setup_checkpoint_dir(run_name: str, base_dir: str = "checkpoints") -> Path:
     (checkpoint_dir / "logs").mkdir(exist_ok=True)
     
     return checkpoint_dir
+
+
+def resolve_latest_checkpoint(
+    base_dir: Path,
+    run_name: Optional[str] = None,
+    prefer_step: bool = True
+) -> Optional[Path]:
+    """Resolve the most recent checkpoint path under the checkpoints base directory."""
+    if not base_dir.exists():
+        return None
+
+    search_dirs = []
+    if run_name:
+        run_dir = base_dir / run_name
+        if run_dir.exists():
+            search_dirs.append(run_dir)
+        search_dirs.extend([p for p in base_dir.glob(f"{run_name}_*") if p.is_dir()])
+    else:
+        search_dirs = [p for p in base_dir.iterdir() if p.is_dir()]
+
+    candidates = []
+    for run_dir in search_dirs:
+        step_path = run_dir / "checkpoints" / "step_checkpoint.pth"
+        latest_path = run_dir / "checkpoints" / "latest.pth"
+        if step_path.exists():
+            candidates.append((step_path, True, step_path.stat().st_mtime))
+        if latest_path.exists():
+            candidates.append((latest_path, False, latest_path.stat().st_mtime))
+
+    if not candidates:
+        return None
+
+    if prefer_step:
+        step_candidates = [c for c in candidates if c[1]]
+        if step_candidates:
+            candidates = step_candidates
+
+    candidates.sort(key=lambda item: item[2], reverse=True)
+    return candidates[0][0]
+
+
+def load_checkpoint_summary(checkpoint_path: Path) -> Dict[str, Any]:
+    """Load a checkpoint and return summary info without restoring training state."""
+    checkpoint = torch.load(checkpoint_path, map_location='cpu')
+    return {
+        "epoch": checkpoint.get("epoch"),
+        "global_step": checkpoint.get("global_step"),
+        "best_scores": checkpoint.get("best_scores", {}),
+        "val_metrics": checkpoint.get("val_metrics", {}),
+        "is_step_checkpoint": checkpoint.get("is_step_checkpoint", False),
+    }
 
 
 def load_checkpoint(
@@ -314,8 +383,12 @@ def load_checkpoint(
     
     # Load optimizer state
     if 'optimizer_state_dict' in checkpoint:
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        print("  Optimizer state loaded")
+        try:
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            print("  Optimizer state loaded")
+        except ValueError as exc:
+            print(f"  [WARN] Optimizer state not loaded: {exc}")
+            print("  [WARN] Training will continue with fresh optimizer state")
     
     # Load scheduler state
     if scheduler is not None and 'scheduler_state_dict' in checkpoint:
@@ -376,8 +449,12 @@ def load_step_checkpoint(
     print("  Model state loaded")
 
     # Load optimizer state
-    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-    print("  Optimizer state loaded")
+    try:
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        print("  Optimizer state loaded")
+    except ValueError as exc:
+        print(f"  [WARN] Optimizer state not loaded: {exc}")
+        print("  [WARN] Training will continue with fresh optimizer state")
 
     # Load scheduler state
     if scheduler is not None and checkpoint.get('scheduler_state_dict') is not None:
@@ -592,6 +669,49 @@ def verify_plots(
         else:
             print("  [WARN] No TensorBoard data found for verification")
             verification_report.append("[WARN] No TensorBoard data found")
+
+    # Verify JSON results file
+    print("\n[JSON Results Check]")
+    results_path = plots_dir / "results.json"
+    if results_path.exists():
+        try:
+            with open(results_path, "r", encoding="utf-8") as f:
+                results_json = json.load(f)
+            required_keys = ["best_scores", "per_epoch", "metric_series"]
+            missing = [key for key in required_keys if key not in results_json]
+            if missing:
+                print(f"  [WARN] results.json missing keys: {missing}")
+                verification_report.append(f"[WARN] results.json missing keys: {missing}")
+                all_passed = False
+            else:
+                print("  [OK] results.json present with required keys")
+                verification_report.append("[OK] results.json present with required keys")
+
+            if scalars and not results_json.get("per_epoch"):
+                print("  [WARN] TensorBoard data found but per_epoch is empty in results.json")
+                verification_report.append("[WARN] results.json per_epoch empty with TB data")
+                all_passed = False
+
+            for metric in key_metrics:
+                if metric in scalars:
+                    filtered = filter_latest_run_steps(scalars.get(metric, []))
+                    json_series = results_json.get("metric_series", {}).get(metric, [])
+                    if json_series and len(json_series) != len(filtered):
+                        print(
+                            f"  [WARN] results.json series length mismatch for {metric} "
+                            f"(json={len(json_series)}, tb={len(filtered)})"
+                        )
+                        verification_report.append(
+                            f"[WARN] results.json series length mismatch for {metric}"
+                        )
+        except Exception as exc:
+            print(f"  [WARN] Failed to read results.json: {exc}")
+            verification_report.append(f"[WARN] Failed to read results.json: {exc}")
+            all_passed = False
+    else:
+        print("  [MISSING] results.json MISSING")
+        verification_report.append("[MISSING] results.json MISSING")
+        all_passed = False
     
     # Save verification report
     report_path = plots_dir / "verification_report.txt"
@@ -707,8 +827,35 @@ def main():
     use_curriculum = not args.no_curriculum
     warmup_epochs = args.warmup_epochs
     
-    # Setup checkpoint directory
-    checkpoint_dir = setup_checkpoint_dir(args.run_name, args.checkpoint_dir)
+    # Resolve run directory and optionally reset it
+    checkpoints_base = Path(args.checkpoint_dir)
+    run_base = checkpoints_base / args.run_name
+    step_checkpoint_exists = (run_base / "checkpoints" / "step_checkpoint.pth").exists()
+    reset_run_dir = not (args.resume or args.resume_latest or args.show_last_results or step_checkpoint_exists)
+    checkpoint_dir = setup_checkpoint_dir(args.run_name, args.checkpoint_dir, reset=reset_run_dir)
+
+    # Show last results and exit if requested (no model/data setup needed)
+    if args.show_last_results:
+        latest_path = resolve_latest_checkpoint(
+            checkpoints_base,
+            run_name=args.run_name,
+            prefer_step=False
+        )
+        if latest_path is None:
+            print("No checkpoint found to summarize.")
+            return
+        summary = load_checkpoint_summary(latest_path)
+        print("\nLatest checkpoint summary:")
+        print(f"  Path: {latest_path}")
+        print(f"  Epoch: {summary.get('epoch')}")
+        print(f"  Global step: {summary.get('global_step')}")
+        print(f"  Is step checkpoint: {summary.get('is_step_checkpoint')}")
+        best_scores = summary.get("best_scores", {})
+        if best_scores:
+            print(f"  Best DeepGlobe mIoU: {best_scores.get('dg_mIoU', -1.0):.4f}")
+            print(f"  Best xBD IoU (destroyed): {best_scores.get('xbd_iou_destroyed', -1.0):.4f}")
+            print(f"  Best Combined score: {best_scores.get('combined', -1.0):.4f}")
+        return
     
     # Create model
     print(f"\nCreating model with {encoder_type} encoder and {decoder_type} decoder...")
@@ -732,13 +879,15 @@ def main():
     # Create dataloaders
     print("\nCreating dataloaders...")
     ohem_config = config.get("ohem", {}) if config.get("ohem", {}).get("enabled", False) else None
+    rare_sampling_config = config.get("rare_sampling", {}) if config.get("rare_sampling", {}).get("enabled", False) else None
     dg_train, dg_val, xbd_train, xbd_val = create_dataloaders(
         batch_size=batch_size,
         num_workers=0,  # 0 for Windows to avoid multiprocessing issues
         deepglobe_metadata_path=config["deepglobe_metadata"],
         xbd_metadata_path=config["xbd_metadata"],
         seed=42,
-        ohem_config=ohem_config
+        ohem_config=ohem_config,
+        rare_sampling_config=rare_sampling_config
     )
     
     print(f"  DeepGlobe train: {len(dg_train)} batches")
@@ -784,6 +933,7 @@ def main():
     if use_amp:
         scaler = torch.amp.GradScaler('cuda')
 
+
     # Load checkpoint if resuming
     start_epoch = 0
     best_scores = {
@@ -807,6 +957,37 @@ def main():
             )
             # Don't also load from --resume if we have step checkpoint
             print("  Will resume from step checkpoint (ignoring --resume if provided)")
+
+    # Load from latest checkpoint if requested (and no step checkpoint found)
+    if args.resume_latest and resume_step_state is None:
+        latest_path = resolve_latest_checkpoint(
+            checkpoints_base,
+            run_name=args.run_name,
+            prefer_step=True
+        )
+        if latest_path is None:
+            print("No checkpoint found to resume.")
+        else:
+            latest_mtime = datetime.fromtimestamp(latest_path.stat().st_mtime)
+            print(f"\n[Resume Latest] Using checkpoint: {latest_path} (mtime={latest_mtime})")
+            if latest_path.name == "step_checkpoint.pth":
+                resume_step_state = load_step_checkpoint(
+                    latest_path,
+                    model,
+                    optimizer,
+                    scheduler,
+                    scaler
+                )
+                print("  Will resume from step checkpoint")
+            else:
+                start_epoch, best_scores = load_checkpoint(
+                    latest_path,
+                    model,
+                    optimizer,
+                    scheduler
+                )
+                if start_epoch >= args.epochs:
+                    print(f"  Warning: Starting epoch {start_epoch} >= total epochs {args.epochs}")
 
     # Load from regular checkpoint if resuming (and no step checkpoint found)
     if args.resume and resume_step_state is None:
@@ -928,6 +1109,14 @@ def main():
             
             # Generate plots
             plot_success = generate_training_plots(
+                log_dir=log_dir,
+                best_scores=best_scores,
+                output_dir=plots_dir,
+                run_name=run_name
+            )
+
+            # Export per-epoch results to JSON (for robust plotting later)
+            export_training_results_json(
                 log_dir=log_dir,
                 best_scores=best_scores,
                 output_dir=plots_dir,

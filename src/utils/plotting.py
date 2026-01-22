@@ -12,6 +12,8 @@ import numpy as np
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 import warnings
+import json
+from datetime import datetime
 
 # Seaborn import (required for plotting)
 try:
@@ -87,6 +89,76 @@ def extract_tensorboard_scalars(log_dir: Path) -> Dict[str, List[Tuple[int, floa
         return {}
     
     return scalars
+
+
+def build_epoch_summary(
+    scalars: Dict[str, List[Tuple[int, float]]]
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, float]]]]:
+    """
+    Build per-epoch summaries and per-metric series from TensorBoard scalars.
+
+    Returns:
+        Tuple of (per_epoch_list, metric_series_dict).
+    """
+    metric_series = {}
+    epoch_values = {}
+
+    for tag, series in scalars.items():
+        filtered = filter_latest_run_steps(series)
+        if not filtered:
+            continue
+        metric_series[tag] = [{"step": int(step), "value": float(value)} for step, value in filtered]
+        for step, value in filtered:
+            epoch_values.setdefault(int(step), {})[tag] = float(value)
+
+    per_epoch = []
+    for step in sorted(epoch_values.keys()):
+        entry = {"epoch": int(step)}
+        entry.update(epoch_values[step])
+        per_epoch.append(entry)
+
+    return per_epoch, metric_series
+
+
+def export_training_results_json(
+    log_dir: Path,
+    best_scores: Dict[str, float],
+    output_dir: Path,
+    run_name: Optional[str] = None
+) -> Path:
+    """
+    Export per-epoch training results to JSON.
+
+    Args:
+        log_dir: Directory containing TensorBoard event files
+        best_scores: Dictionary of best scores
+        output_dir: Directory to save the JSON file
+        run_name: Optional run name
+
+    Returns:
+        Path to the written JSON file
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results_path = output_dir / "results.json"
+
+    scalars = extract_tensorboard_scalars(log_dir)
+    per_epoch, metric_series = build_epoch_summary(scalars) if scalars else ([], {})
+
+    payload = {
+        "run_name": run_name,
+        "log_dir": str(log_dir),
+        "generated_at": datetime.utcnow().isoformat() + "Z",
+        "best_scores": {k: float(v) for k, v in best_scores.items()},
+        "per_epoch": per_epoch,
+        "metric_series": metric_series,
+    }
+
+    with open(results_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+    print(f"  Saved: {results_path.name}")
+    return results_path
 
 
 def filter_latest_run_steps(steps_values: List[Tuple[int, float]]) -> List[Tuple[int, float]]:

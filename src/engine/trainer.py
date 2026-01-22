@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
-from typing import Dict, Optional, Tuple, Any
+from typing import Dict, Optional, Tuple, Any, Callable
 import os
 import time
 from pathlib import Path
@@ -52,6 +52,35 @@ def freeze_batchnorm(model: nn.Module) -> int:
             m.eval()
             count += 1
     return count
+
+
+def log_per_class_metrics(
+    logger: Optional[Any],
+    metrics: Dict[str, Any],
+    prefix: str,
+    epoch: int
+):
+    """Log per-class IoU/Dice metrics if present."""
+    if logger is None:
+        return
+
+    iou_list = metrics.get("iou_per_class")
+    if isinstance(iou_list, (list, tuple)):
+        iou_dict = {f"class_{i}": float(v) for i, v in enumerate(iou_list)}
+        logger.log_scalars(f"{prefix}/iou_per_class", iou_dict, epoch)
+
+    dice_list = metrics.get("dice_per_class")
+    if isinstance(dice_list, (list, tuple)):
+        dice_dict = {f"class_{i}": float(v) for i, v in enumerate(dice_list)}
+        logger.log_scalars(f"{prefix}/dice_per_class", dice_dict, epoch)
+
+
+def _log_step_message(pbar: Optional[tqdm], message: str):
+    """Write a message without breaking the progress bar."""
+    if pbar is not None:
+        pbar.write(message)
+    else:
+        print(message)
 
 
 def train_one_epoch_dg_only(
@@ -164,14 +193,23 @@ def train_one_epoch_dg_only(
 
         # Guard against non-finite inputs and invalid mask ids
         if not torch.isfinite(images).all():
-            print(f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros.")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros."
+                )
             images = torch.nan_to_num(images, nan=0.0, posinf=0.0, neginf=0.0)
         if masks.is_floating_point() and (not torch.isfinite(masks).all()):
-            print(f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros.")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros."
+                )
             masks = torch.nan_to_num(masks, nan=0.0, posinf=6.0, neginf=0.0)
         if masks.min() < 0 or masks.max() > 6:
-            print(f"[WARN] DeepGlobe mask out of range at step {actual_step}: "
-                  f"min={masks.min().item()} max={masks.max().item()} (clipping to [0,6])")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] DeepGlobe mask out of range at step {actual_step}: "
+                    f"min={masks.min().item()} max={masks.max().item()} (clipping to [0,6])"
+                )
             masks = masks.clamp(min=0, max=6)
 
         optimizer.zero_grad()
@@ -185,8 +223,11 @@ def train_one_epoch_dg_only(
             # If AMP produced non-finite logits, skip step to avoid fp32 OOM.
             if not torch.isfinite(logits).all():
                 non_finite_count = (~torch.isfinite(logits)).sum().item()
-                print(f"[WARN] Non-finite DG logits at step {actual_step} "
-                      f"(count={non_finite_count}); skipping step to avoid fp32 OOM.")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] Non-finite DG logits at step {actual_step} "
+                    f"(count={non_finite_count}); skipping step to avoid fp32 OOM."
+                )
                 optimizer.zero_grad(set_to_none=True)
                 if scaler is not None:
                     scaler.update()
@@ -285,13 +326,15 @@ def train_one_epoch_dg_only(
                 is_warmup=True,
                 dg_iter_count=dg_iter_count,
                 xbd_iter_count=0,
+                log_fn=pbar.write if pbar is not None else None,
             )
 
         total_time = time.time() - step_start
 
-        # Print detailed breakdown on a single updating line
+        avg_dg_loss = sum(dg_losses) / len(dg_losses)
         timing_line = (
-            f"[Timing] Step {actual_step} | "
+            f"DG_loss {avg_dg_loss:.4f} | "
+            f"Step {actual_step} | "
             f"Total {total_time:.2f}s | "
             f"Data {data_time:.2f}s ({data_time/total_time*100:.1f}%) | "
             f"Xfer {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%) | "
@@ -299,19 +342,18 @@ def train_one_epoch_dg_only(
             f"Bwd {backward_time:.2f}s ({backward_time/total_time*100:.1f}%) | "
             f"OHEM {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)"
         )
-        print(f"\r{timing_line}", end="", flush=True)
 
         if torch.cuda.is_available() and total_memory is not None:
             allocated = torch.cuda.memory_allocated() / 1024**3
             reserved = torch.cuda.memory_reserved() / 1024**3
             peak_allocated = torch.cuda.max_memory_allocated() / 1024**3
             utilization_pct = (allocated / total_memory * 100) if total_memory > 0 else 0
-            print(f"  [GPU Memory] Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, "
-                  f"Peak: {peak_allocated:.2f}GB ({utilization_pct:.1f}% utilization)")
+            timing_line += (
+                f" | GPU {allocated:.2f}G/{total_memory:.0f}G "
+                f"(res {reserved:.2f}G, peak {peak_allocated:.2f}G, {utilization_pct:.1f}%)"
+            )
 
-        # Update progress bar with current loss
-        avg_dg_loss = sum(dg_losses) / len(dg_losses)
-        pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}'})
+        pbar.set_postfix_str(timing_line, refresh=True)
     
     pbar.close()
     return {
@@ -451,10 +493,16 @@ def train_one_epoch(
 
             # Guard against non-finite inputs
             if not torch.isfinite(images).all():
-                print(f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros.")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros."
+                )
                 images = torch.nan_to_num(images, nan=0.0, posinf=0.0, neginf=0.0)
             if masks.is_floating_point() and (not torch.isfinite(masks).all()):
-                print(f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros.")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros."
+                )
                 masks = torch.nan_to_num(masks, nan=0.0, posinf=6.0, neginf=0.0)
 
             optimizer.zero_grad()
@@ -521,9 +569,8 @@ def train_one_epoch(
                 dg_ohem.update_losses(indices, [loss.item()])
             ohem_time = time.time() - ohem_start
 
-            # Update progress bar with current loss
+            # Update progress bar with current loss (xBD not updated this step)
             avg_dg_loss = sum(dg_losses) / len(dg_losses)
-            pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': '---'})
 
         else:
             # Odd step: xBD
@@ -550,10 +597,16 @@ def train_one_epoch(
 
             # Guard against non-finite inputs
             if not torch.isfinite(images).all():
-                print(f"[WARN] Non-finite xBD images at step {actual_step}; replacing with zeros.")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] Non-finite xBD images at step {actual_step}; replacing with zeros."
+                )
                 images = torch.nan_to_num(images, nan=0.0, posinf=0.0, neginf=0.0)
             if masks.is_floating_point() and (not torch.isfinite(masks).all()):
-                print(f"[WARN] Non-finite xBD masks at step {actual_step}; replacing with zeros.")
+                _log_step_message(
+                    pbar,
+                    f"[WARN] Non-finite xBD masks at step {actual_step}; replacing with zeros."
+                )
                 masks = torch.nan_to_num(masks, nan=0.0, posinf=4.0, neginf=0.0)
 
             optimizer.zero_grad()
@@ -623,7 +676,6 @@ def train_one_epoch(
             # Update progress bar with current loss
             avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
             avg_dg_loss = sum(dg_losses) / len(dg_losses) if dg_losses else 0.0
-            pbar.set_postfix({'DG_loss': f'{avg_dg_loss:.4f}', 'xBD_loss': f'{avg_xbd_loss:.4f}'})
 
         # Step Checkpoint (after optimizer step, at end of each step)
         if step_checkpoint_manager is not None and step_checkpoint_manager.should_save(actual_step):
@@ -640,11 +692,16 @@ def train_one_epoch(
                 is_warmup=False,
                 dg_iter_count=dg_iter_count,
                 xbd_iter_count=xbd_iter_count,
+                log_fn=pbar.write if pbar is not None else None,
             )
 
         total_time = time.time() - step_start
+        avg_dg_loss = sum(dg_losses) / len(dg_losses) if dg_losses else 0.0
+        avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
         timing_line = (
-            f"[Timing-B] Step {actual_step} | "
+            f"DG_loss {avg_dg_loss:.4f} | "
+            f"xBD_loss {avg_xbd_loss:.4f} | "
+            f"Step {actual_step} | "
             f"Total {total_time:.2f}s | "
             f"Data {data_time:.2f}s ({data_time/total_time*100:.1f}%) | "
             f"Xfer {transfer_time:.2f}s ({transfer_time/total_time*100:.1f}%) | "
@@ -652,7 +709,7 @@ def train_one_epoch(
             f"Bwd {backward_time:.2f}s ({backward_time/total_time*100:.1f}%) | "
             f"OHEM {ohem_time:.3f}s ({ohem_time/total_time*100:.1f}%)"
         )
-        print(f"\r{timing_line}", end="", flush=True)
+        pbar.set_postfix_str(timing_line, refresh=True)
 
     pbar.close()
     print()
@@ -909,10 +966,10 @@ def train_multi_task(
     dg_val: DataLoader,
     xbd_train: DataLoader,
     xbd_val: DataLoader,
-    optimizer: Optional[torch.optim.Optimizer] = None,
     num_epochs: int,
     device: torch.device,
     checkpoint_dir: Path,
+    optimizer: Optional[torch.optim.Optimizer] = None,
     seed: int = 42,
     lr: float = 3e-4,
     weight_decay: float = 1e-4,
@@ -987,6 +1044,10 @@ def train_multi_task(
     """
     # Set seed for reproducibility
     set_seed(seed)
+
+    log_per_class = False
+    if config is not None:
+        log_per_class = config.get("logging", {}).get("log_per_class_metrics", False)
 
     # Move model to device
     model = model.to(device)
@@ -1075,6 +1136,7 @@ def train_multi_task(
     global_step = 0
     start_epoch = 1
     start_step = 0  # For mid-epoch resumption
+    resume_global_step_base = None
 
     # Initialize to -1.0 (ensures 0.0 metrics trigger first save)
     best_scores = {
@@ -1088,6 +1150,7 @@ def train_multi_task(
         start_epoch = resume_step_state['epoch']
         start_step = resume_step_state['step_in_epoch'] + 1  # Resume from next step
         global_step = resume_step_state['global_step']
+        resume_global_step_base = max(0, global_step - start_step)
         best_scores = resume_step_state.get('best_scores', best_scores)
         print(f"[Resuming from step checkpoint] Epoch {start_epoch}, step {start_step}")
 
@@ -1099,6 +1162,10 @@ def train_multi_task(
     for epoch in range(start_epoch, num_epochs + 1):
         # Determine start_step for this epoch (only non-zero for resumed epoch)
         epoch_start_step = start_step if epoch == start_epoch else 0
+        if resume_global_step_base is not None and epoch == start_epoch:
+            epoch_global_step_offset = resume_global_step_base
+        else:
+            epoch_global_step_offset = global_step
         is_warmup = use_curriculum and epoch <= warmup_epochs
         
         if is_warmup:
@@ -1116,7 +1183,7 @@ def train_multi_task(
                 step_checkpoint_manager=step_checkpoint_manager,
                 epoch=epoch,
                 start_step=epoch_start_step,
-                global_step_offset=global_step,
+                global_step_offset=epoch_global_step_offset,
                 best_scores=best_scores,
                 scheduler=scheduler,
             )
@@ -1154,6 +1221,23 @@ def train_multi_task(
                     logger.log_scalar("val/deepglobe/loss", val_metrics['dg_loss'], epoch)
                 if validate_xbd_during_warmup and 'xbd_loss' in val_metrics and val_metrics['xbd_loss'] is not None:
                     logger.log_scalar("val/xbd/loss", val_metrics['xbd_loss'], epoch)
+                if log_per_class:
+                    log_per_class_metrics(logger, val_metrics, "val/deepglobe", epoch)
+                    if validate_xbd_during_warmup:
+                        xbd_iou = val_metrics.get("xbd_iou_per_class")
+                        xbd_dice = val_metrics.get("xbd_dice_per_class")
+                        if isinstance(xbd_iou, (list, tuple)):
+                            logger.log_scalars(
+                                "val/xbd/iou_per_class",
+                                {f"class_{i}": float(v) for i, v in enumerate(xbd_iou)},
+                                epoch
+                            )
+                        if isinstance(xbd_dice, (list, tuple)):
+                            logger.log_scalars(
+                                "val/xbd/dice_per_class",
+                                {f"class_{i}": float(v) for i, v in enumerate(xbd_dice)},
+                                epoch
+                            )
 
             # Update best scores
             if val_metrics['dg_mIoU'] > best_scores['dg_mIoU']:
@@ -1188,7 +1272,7 @@ def train_multi_task(
                 step_checkpoint_manager=step_checkpoint_manager,
                 epoch=epoch,
                 start_step=epoch_start_step,
-                global_step_offset=global_step,
+                global_step_offset=epoch_global_step_offset,
                 best_scores=best_scores,
                 scheduler=scheduler,
             )
@@ -1263,6 +1347,22 @@ def train_multi_task(
                     logger.log_scalar("val/deepglobe/loss", val_metrics['dg_loss'], epoch)
                 if 'xbd_loss' in val_metrics and val_metrics['xbd_loss'] is not None:
                     logger.log_scalar("val/xbd/loss", val_metrics['xbd_loss'], epoch)
+                if log_per_class:
+                    log_per_class_metrics(logger, val_metrics, "val/deepglobe", epoch)
+                    xbd_iou = val_metrics.get("xbd_iou_per_class")
+                    xbd_dice = val_metrics.get("xbd_dice_per_class")
+                    if isinstance(xbd_iou, (list, tuple)):
+                        logger.log_scalars(
+                            "val/xbd/iou_per_class",
+                            {f"class_{i}": float(v) for i, v in enumerate(xbd_iou)},
+                            epoch
+                        )
+                    if isinstance(xbd_dice, (list, tuple)):
+                        logger.log_scalars(
+                            "val/xbd/dice_per_class",
+                            {f"class_{i}": float(v) for i, v in enumerate(xbd_dice)},
+                            epoch
+                        )
 
             # Save checkpoint (single checkpoint mode - always overwrites latest.pth)
             checkpoint_manager.save_checkpoint(
@@ -1395,6 +1495,7 @@ class StepCheckpointManager:
         is_warmup: bool,
         dg_iter_count: int,
         xbd_iter_count: int = 0,
+        log_fn: Optional[Callable[[str], None]] = None,
     ):
         """Save step-level checkpoint with all resumption data.
 
@@ -1457,7 +1558,14 @@ class StepCheckpointManager:
         }
 
         torch.save(checkpoint, self.checkpoint_path)
-        print(f"  [Step Checkpoint] Saved at epoch {epoch}, step {step_in_epoch + 1} (global_step {global_step})")
+        message = (
+            f"  [Step Checkpoint] Saved at epoch {epoch}, "
+            f"step {step_in_epoch + 1} (global_step {global_step})"
+        )
+        if log_fn is not None:
+            log_fn(message)
+        else:
+            print(message)
 
     def load_step_checkpoint(self) -> Optional[Dict]:
         """Load step checkpoint if it exists.
