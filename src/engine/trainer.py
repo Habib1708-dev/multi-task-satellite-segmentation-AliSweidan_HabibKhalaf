@@ -193,23 +193,23 @@ def train_one_epoch_dg_only(
 
         # Guard against non-finite inputs and invalid mask ids
         if not torch.isfinite(images).all():
-                _log_step_message(
-                    pbar,
-                    f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros."
-                )
+            _log_step_message(
+                pbar,
+                f"[WARN] Non-finite DeepGlobe images at step {actual_step}; replacing with zeros."
+            )
             images = torch.nan_to_num(images, nan=0.0, posinf=0.0, neginf=0.0)
         if masks.is_floating_point() and (not torch.isfinite(masks).all()):
-                _log_step_message(
-                    pbar,
-                    f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros."
-                )
+            _log_step_message(
+                pbar,
+                f"[WARN] Non-finite DeepGlobe masks at step {actual_step}; replacing with zeros."
+            )
             masks = torch.nan_to_num(masks, nan=0.0, posinf=6.0, neginf=0.0)
         if masks.min() < 0 or masks.max() > 6:
-                _log_step_message(
-                    pbar,
-                    f"[WARN] DeepGlobe mask out of range at step {actual_step}: "
-                    f"min={masks.min().item()} max={masks.max().item()} (clipping to [0,6])"
-                )
+            _log_step_message(
+                pbar,
+                f"[WARN] DeepGlobe mask out of range at step {actual_step}: "
+                f"min={masks.min().item()} max={masks.max().item()} (clipping to [0,6])"
+            )
             masks = masks.clamp(min=0, max=6)
 
         optimizer.zero_grad()
