@@ -1118,6 +1118,8 @@ def train_one_epoch(
 
     dg_losses = []
     xbd_losses = []
+    last_dg_loss = None
+    last_xbd_loss = None
     mtl_weights_info = {}  # Track uncertainty MTL weights
 
     # Check if OHEM is enabled
@@ -1295,6 +1297,7 @@ def train_one_epoch(
                     grad_tracker.update("DG", dg_norm)
 
             dg_losses.append(loss.item())
+            last_dg_loss = loss.item()
 
             # Update OHEM sampler with loss feedback
             ohem_start = time.time()
@@ -1425,6 +1428,7 @@ def train_one_epoch(
                     grad_tracker.update("xBD", xbd_norm)
 
             xbd_losses.append(loss.item())
+            last_xbd_loss = loss.item()
 
             # Update OHEM sampler with loss feedback
             ohem_start = time.time()
@@ -1456,10 +1460,14 @@ def train_one_epoch(
         total_time = time.time() - step_start
         avg_dg_loss = sum(dg_losses) / len(dg_losses) if dg_losses else 0.0
         avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
+        last_dg_display = last_dg_loss if last_dg_loss is not None else avg_dg_loss
+        last_xbd_display = last_xbd_loss if last_xbd_loss is not None else avg_xbd_loss
         timing_line = (
             f"Epoch {epoch} | "
             f"DG_loss {avg_dg_loss:.4f} | "
             f"xBD_loss {avg_xbd_loss:.4f} | "
+            f"DG_last {last_dg_display:.4f} | "
+            f"xBD_last {last_xbd_display:.4f} | "
             f"Step {actual_step} | "
             f"Total {total_time:.2f}s | "
             f"Data {data_time:.2f}s ({data_time/total_time*100:.1f}%) | "
