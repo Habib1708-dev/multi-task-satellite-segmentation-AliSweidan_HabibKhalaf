@@ -129,6 +129,11 @@ class OHEMBatchSampler(Sampler):
         # Sample indices for current epoch
         self._sample_indices: List[int] = []
 
+    @property
+    def current_batch(self) -> int:
+        """Alias for legacy logging (matches trainer expectation)."""
+        return self.batch_count
+
     def set_external_probs(self, external_probs: Optional[np.ndarray]):
         """Update external probability vector (normalized)."""
         if external_probs is None:

@@ -47,7 +47,10 @@ def lovasz_grad(gt_sorted: torch.Tensor) -> torch.Tensor:
     union = gts + (1 - gt_sorted).float().cumsum(0)
 
     # Add epsilon to prevent division by zero when union = 0 (all background)
-    jaccard = 1.0 - intersection / (union + 1e-6)
+    # Increased from 1e-6 to 1e-3 to prevent extreme gradients (1e6 -> 1e3)
+    jaccard = 1.0 - intersection / (union + 1e-3)
+    # Clamp to prevent extreme gradient values that can cause NaN propagation
+    jaccard = jaccard.clamp(max=10.0)
 
     if p > 1:
         # Compute difference: grad[i] = jaccard[i] - jaccard[i-1]
@@ -189,8 +192,8 @@ class LovaszSoftmaxLoss(nn.Module):
         Returns:
             Scalar loss tensor
         """
-        # Convert logits to probabilities
-        probs = F.softmax(logits, dim=1)
+        # Convert logits to probabilities with explicit clamping for numerical stability
+        probs = F.softmax(logits, dim=1).clamp(min=1e-7, max=1.0)
 
         # Flatten and filter
         probs_flat, target_flat = flatten_probs(

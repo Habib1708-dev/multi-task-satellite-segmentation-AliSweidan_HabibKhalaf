@@ -13,12 +13,14 @@ Features:
 """
 
 import argparse
+import ast
 import json
 import shutil
 import torch
+import torch.nn as nn
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, List, Set
 import sys
 
 from configs.base_config import BASE_CONFIG
@@ -269,6 +271,187 @@ def load_config(custom_config_path: Optional[str] = None) -> Dict[str, Any]:
     return config
 
 
+def _coerce_arg_value(raw_value: str) -> Any:
+    """Convert args.txt string values into Python types when possible."""
+    raw_value = raw_value.strip()
+    if raw_value == "":
+        return raw_value
+    try:
+        return ast.literal_eval(raw_value)
+    except (ValueError, SyntaxError):
+        return raw_value
+
+
+def load_saved_args(args_path: Path) -> Dict[str, Any]:
+    """Load saved CLI args from args.txt into a dict."""
+    if not args_path.exists():
+        return {}
+    saved_args: Dict[str, Any] = {}
+    with open(args_path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("=") or line.startswith("Command line arguments"):
+                continue
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            saved_args[key.strip()] = _coerce_arg_value(value)
+    return saved_args
+
+
+def load_saved_config(run_dir: Path) -> Optional[Dict[str, Any]]:
+    """Load saved run config.json if present (raw JSON)."""
+    config_path = run_dir / "config.json"
+    if not config_path.exists():
+        return None
+    with open(config_path, "r") as f:
+        return json.load(f)
+
+
+def collect_cli_overrides(argv: List[str]) -> Set[str]:
+    """Detect which args were explicitly provided on the CLI."""
+    flag_map = {
+        "epochs": "--epochs",
+        "max_steps_per_epoch": "--max-steps-per-epoch",
+        "warmup_steps_per_epoch": "--warmup-steps-per-epoch",
+        "warmup_epochs": "--warmup-epochs",
+        "max_val_steps": "--max-val-steps",
+        "smoke_test": "--smoke-test",
+        "encoder": "--encoder",
+        "decoder": "--decoder",
+        "loss": "--loss",
+        "no_uncertainty_mtl": "--no-uncertainty-mtl",
+        "no_ohem": "--no-ohem",
+        "no_curriculum": "--no-curriculum",
+        "no_early_stopping": "--no-early-stopping",
+        "step_checkpoint": "--step-checkpoint",
+        "step_checkpoint_interval": "--step-checkpoint-interval",
+        "config": "--config",
+    }
+    overrides: Set[str] = set()
+    for key, flag in flag_map.items():
+        if flag in argv:
+            overrides.add(key)
+    return overrides
+
+
+def apply_saved_args(
+    args: argparse.Namespace,
+    saved_args: Dict[str, Any],
+    overrides: Set[str]
+) -> Dict[str, Tuple[Any, Any]]:
+    """Apply saved args unless overridden by CLI."""
+    keys_to_apply = [
+        "epochs",
+        "max_steps_per_epoch",
+        "warmup_steps_per_epoch",
+        "warmup_epochs",
+        "max_val_steps",
+        "smoke_test",
+        "encoder",
+        "decoder",
+        "loss",
+        "no_uncertainty_mtl",
+        "no_ohem",
+        "no_curriculum",
+        "no_early_stopping",
+        "step_checkpoint",
+        "step_checkpoint_interval",
+    ]
+    changes: Dict[str, Tuple[Any, Any]] = {}
+    for key in keys_to_apply:
+        if key in saved_args and key not in overrides:
+            current_value = getattr(args, key, None)
+            saved_value = saved_args[key]
+            if current_value != saved_value:
+                setattr(args, key, saved_value)
+                changes[key] = (current_value, saved_value)
+    return changes
+
+
+def log_resume_settings_audit(
+    run_dir: Path,
+    saved_args: Dict[str, Any],
+    cli_overrides: Set[str],
+    args: argparse.Namespace,
+    config: Dict[str, Any],
+    saved_config: Optional[Dict[str, Any]],
+    using_saved_config: bool,
+) -> None:
+    """Log a resume audit to highlight mismatches."""
+    print("\n" + "=" * 70)
+    print("RESUME SETTINGS AUDIT")
+    print("=" * 70)
+    print(f"  Run directory: {run_dir}")
+    print(f"  Config source: {'saved config.json' if using_saved_config else 'CLI/base config'}")
+
+    if not saved_args:
+        print("  Saved args: NOT FOUND (using current CLI/defaults)")
+    else:
+        print("\n  [CLI Args]")
+        keys = [
+            "epochs",
+            "warmup_epochs",
+            "max_steps_per_epoch",
+            "warmup_steps_per_epoch",
+            "max_val_steps",
+            "loss",
+            "encoder",
+            "decoder",
+            "no_uncertainty_mtl",
+            "no_ohem",
+            "no_curriculum",
+            "no_early_stopping",
+            "step_checkpoint",
+            "step_checkpoint_interval",
+            "smoke_test",
+        ]
+        for key in keys:
+            if key not in saved_args:
+                continue
+            saved_val = saved_args.get(key)
+            effective_val = getattr(args, key, None)
+            if key in cli_overrides:
+                note = "CLI override"
+            else:
+                note = "match" if saved_val == effective_val else "changed"
+            print(f"  {key}: saved={saved_val} -> effective={effective_val} [{note}]")
+
+    def get_nested(cfg: Dict[str, Any], path: List[str]) -> Any:
+        current = cfg
+        for part in path:
+            if not isinstance(current, dict):
+                return None
+            current = current.get(part)
+        return current
+
+    if saved_config is not None:
+        print("\n  [Config Flags]")
+        config_keys = {
+            "ohem.enabled": ["ohem", "enabled"],
+            "uncertainty_mtl.enabled": ["uncertainty_mtl", "enabled"],
+            "early_stopping.enabled": ["early_stopping", "enabled"],
+            "use_curriculum": ["use_curriculum"],
+            "curriculum_warmup_epochs": ["curriculum_warmup_epochs"],
+            "warmup_epochs": ["warmup_epochs"],
+            "num_epochs": ["num_epochs"],
+        }
+        for label, path in config_keys.items():
+            saved_val = get_nested(saved_config, path)
+            effective_val = get_nested(config, path)
+            if saved_val != effective_val:
+                print(f"  {label}: saved={saved_val} -> effective={effective_val} [changed]")
+            else:
+                print(f"  {label}: {effective_val} [match]")
+
+    if config.get("num_epochs") is not None and config.get("num_epochs") != args.epochs:
+        print(
+            f"\n  [WARN] args.epochs ({args.epochs}) != config.num_epochs ({config.get('num_epochs')})"
+        )
+
+    print("=" * 70 + "\n")
+
+
 def setup_checkpoint_dir(
     run_name: str,
     base_dir: str = "checkpoints",
@@ -340,6 +523,28 @@ def resolve_latest_checkpoint(
     return candidates[0][0]
 
 
+def validate_model_weights(model: nn.Module, context: str = "checkpoint") -> None:
+    """Validate that all model weights are finite (no NaN/Inf).
+
+    Args:
+        model: Model to validate
+        context: Context string for error messages (e.g., "checkpoint path/to/file")
+
+    Raises:
+        RuntimeError: If any parameter contains NaN or Inf values
+    """
+    for name, param in model.named_parameters():
+        if not torch.isfinite(param.data).all():
+            param_min = param.data.min().item() if torch.isfinite(param.data).any() else float('nan')
+            param_max = param.data.max().item() if torch.isfinite(param.data).any() else float('nan')
+            raise RuntimeError(
+                f"Non-finite weights detected in {context}: parameter '{name}' "
+                f"(min={param_min:.4f}, max={param_max:.4f}, shape={param.shape}). "
+                f"This checkpoint may be corrupted from a previous training crash."
+            )
+    print(f"  Weight validation passed: all parameters finite")
+
+
 def load_checkpoint_summary(checkpoint_path: Path) -> Dict[str, Any]:
     """Load a checkpoint and return summary info without restoring training state."""
     checkpoint = torch.load(checkpoint_path, map_location='cpu')
@@ -357,7 +562,7 @@ def load_checkpoint(
     model: MultiTaskSegmentationModel,
     optimizer: torch.optim.Optimizer,
     scheduler: Optional[Any] = None
-) -> Tuple[int, Dict[str, float]]:
+) -> Tuple[int, Dict[str, float], int]:
     """
     Load checkpoint and resume training state.
     
@@ -368,7 +573,7 @@ def load_checkpoint(
         scheduler: Optional scheduler to load state into
         
     Returns:
-        Tuple of (start_epoch, best_scores)
+        Tuple of (start_epoch, best_scores, global_step)
     """
     print(f"\nLoading checkpoint: {checkpoint_path}")
     
@@ -378,6 +583,8 @@ def load_checkpoint(
     if 'model_state_dict' in checkpoint:
         model.load_state_dict(checkpoint['model_state_dict'])
         print("  Model state loaded")
+        # Validate loaded weights are finite (detect corrupted checkpoints)
+        validate_model_weights(model, context=f"checkpoint {checkpoint_path}")
     else:
         raise ValueError("Checkpoint missing 'model_state_dict'")
     
@@ -397,6 +604,7 @@ def load_checkpoint(
     
     # Get start epoch
     start_epoch = checkpoint.get('epoch', 0) + 1
+    global_step = checkpoint.get('global_step', 0)
     print(f"  Resuming from epoch {start_epoch}")
     
     # Get best scores
@@ -410,7 +618,7 @@ def load_checkpoint(
     print(f"    xBD IoU (destroyed): {best_scores.get('xbd_iou_destroyed', -1.0):.4f}")
     print(f"    Combined score: {best_scores.get('combined', -1.0):.4f}")
     
-    return start_epoch, best_scores
+    return start_epoch, best_scores, global_step
 
 
 def load_step_checkpoint(
@@ -418,7 +626,6 @@ def load_step_checkpoint(
     model: MultiTaskSegmentationModel,
     optimizer: torch.optim.Optimizer,
     scheduler: Optional[Any] = None,
-    scaler: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Load step-level checkpoint for mid-epoch resumption.
@@ -428,7 +635,6 @@ def load_step_checkpoint(
         model: Model to load state into
         optimizer: Optimizer to load state into
         scheduler: Optional scheduler to load state into
-        scaler: Optional GradScaler to load state into
 
     Returns:
         Dict with resumption info (epoch, step_in_epoch, global_step, best_scores, is_warmup)
@@ -447,6 +653,8 @@ def load_step_checkpoint(
     # Load model state
     model.load_state_dict(checkpoint['model_state_dict'])
     print("  Model state loaded")
+    # Validate loaded weights are finite (detect corrupted checkpoints)
+    validate_model_weights(model, context=f"step checkpoint {checkpoint_path}")
 
     # Load optimizer state
     try:
@@ -460,11 +668,6 @@ def load_step_checkpoint(
     if scheduler is not None and checkpoint.get('scheduler_state_dict') is not None:
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
         print("  Scheduler state loaded")
-
-    # Load scaler state (AMP)
-    if scaler is not None and checkpoint.get('scaler_state_dict') is not None:
-        scaler.load_state_dict(checkpoint['scaler_state_dict'])
-        print("  GradScaler state loaded")
 
     # Restore random states for reproducibility
     random_states = checkpoint.get('random_states', {})
@@ -494,7 +697,13 @@ def load_step_checkpoint(
     }
 
 
-def save_config(config: Dict[str, Any], args: argparse.Namespace, checkpoint_dir: Path):
+def save_config(
+    config: Dict[str, Any],
+    args: argparse.Namespace,
+    checkpoint_dir: Path,
+    resume_active: bool = False,
+    preserve_existing: bool = True,
+):
     """
     Save configuration and CLI arguments to checkpoint directory.
     
@@ -503,14 +712,18 @@ def save_config(config: Dict[str, Any], args: argparse.Namespace, checkpoint_dir
         args: Parsed command line arguments
         checkpoint_dir: Checkpoint directory
     """
-    # Save config as JSON
+    # Save config as JSON (avoid overwriting original on resume)
     config_path = checkpoint_dir / "config.json"
+    args_path = checkpoint_dir / "args.txt"
+    if resume_active and preserve_existing and config_path.exists():
+        config_path = checkpoint_dir / "config.resume.json"
+        args_path = checkpoint_dir / "args.resume.txt"
+        print("  [Resume] Preserving original config/args; writing resume copies")
     with open(config_path, 'w') as f:
         json.dump(config, f, indent=2)
     print(f"  Saved config to: {config_path}")
     
     # Save CLI arguments
-    args_path = checkpoint_dir / "args.txt"
     with open(args_path, 'w') as f:
         f.write("Command line arguments:\n")
         f.write("=" * 80 + "\n")
@@ -525,7 +738,10 @@ def print_training_summary(
     gpu_config: Dict[str, Any],
     checkpoint_dir: Path,
     use_curriculum: bool,
-    warmup_epochs: int
+    warmup_epochs: int,
+    start_epoch: int = 1,
+    start_global_step: int = 0,
+    resume_active: bool = False,
 ):
     """Print comprehensive training summary."""
     print("\n" + "=" * 80)
@@ -545,6 +761,9 @@ def print_training_summary(
         print(f"  Stage B (Multi-task): {args.epochs - warmup_epochs} epochs")
     else:
         print(f"  Multi-task from start: {args.epochs} epochs")
+    if resume_active:
+        print(f"  Resume Start Epoch: {start_epoch}")
+        print(f"  Resume Global Step: {start_global_step}")
     
     if args.max_steps_per_epoch is not None:
         print(f"  Max steps per epoch: {args.max_steps_per_epoch} (smoke test mode)")
@@ -567,8 +786,6 @@ def print_training_summary(
     print(f"  GPU: {gpu_config.get('gpu_name', 'CPU')}")
     print(f"  VRAM: {gpu_config.get('gpu_memory_gb', 0):.1f} GB")
     print(f"  Batch Size: {config['batch_size_lc']}")
-    print(f"  AMP Enabled: {config['amp']['enabled']}")
-    
     print(f"\n[Optimization]")
     print(f"  Learning Rate: {config['optimizer']['lr']}")
     print(f"  Weight Decay: {config['optimizer']['weight_decay']}")
@@ -583,6 +800,8 @@ def print_training_summary(
     
     if args.resume:
         print(f"  Resuming from: {args.resume}")
+    if args.resume_latest:
+        print("  Resuming from: latest checkpoint")
     
     print()
 
@@ -749,7 +968,22 @@ def main():
     """Main training function."""
     # Parse and validate arguments
     args = parse_args()
-    validate_args(args)
+    cli_overrides = collect_cli_overrides(sys.argv)
+
+    # Detect resume context and load saved run settings
+    run_base = Path(args.checkpoint_dir) / args.run_name
+    step_checkpoint_exists = (run_base / "checkpoints" / "step_checkpoint.pth").exists()
+    resume_active = args.resume or args.resume_latest or step_checkpoint_exists
+    saved_args = load_saved_args(run_base / "args.txt") if resume_active else {}
+    saved_config = load_saved_config(run_base) if resume_active else None
+    using_saved_config = False
+
+    if resume_active and saved_args:
+        apply_saved_args(args, saved_args, cli_overrides)
+
+    if resume_active and saved_config is not None and "config" not in cli_overrides:
+        args.config = str(run_base / "config.json")
+        using_saved_config = True
     
     # Apply smoke test convenience flag
     if args.smoke_test:
@@ -767,6 +1001,8 @@ def main():
         print("  Max steps per epoch: 20")
         print("  Warmup steps per epoch: 10")
         print("  Max validation steps: 5")
+
+    validate_args(args)
     
     print("=" * 80)
     print("PRODUCTION TRAINING - MULTI-TASK SATELLITE SEGMENTATION")
@@ -787,7 +1023,6 @@ def main():
     batch_size = gpu_config['batch_size']
     config["batch_size_lc"] = batch_size
     config["batch_size_dmg"] = batch_size
-    config["amp"]["enabled"] = gpu_config['amp_enabled']
     
     # Get encoder/decoder from args or config
     encoder_type = args.encoder if args.encoder else config.get("encoder_type", "resnet50")
@@ -850,12 +1085,23 @@ def main():
     # Curriculum learning configuration
     use_curriculum = not args.no_curriculum
     warmup_epochs = args.warmup_epochs
+
+    # Resume audit logging (after config/flag overrides)
+    if resume_active:
+        log_resume_settings_audit(
+            run_dir=run_base,
+            saved_args=saved_args,
+            cli_overrides=cli_overrides,
+            args=args,
+            config=config,
+            saved_config=saved_config,
+            using_saved_config=using_saved_config,
+        )
     
     # Resolve run directory and optionally reset it
     checkpoints_base = Path(args.checkpoint_dir)
     run_base = checkpoints_base / args.run_name
-    step_checkpoint_exists = (run_base / "checkpoints" / "step_checkpoint.pth").exists()
-    reset_run_dir = not (args.resume or args.resume_latest or args.show_last_results or step_checkpoint_exists)
+    reset_run_dir = not (resume_active or args.show_last_results)
     checkpoint_dir = setup_checkpoint_dir(args.run_name, args.checkpoint_dir, reset=reset_run_dir)
 
     # Show last results and exit if requested (no model/data setup needed)
@@ -950,16 +1196,9 @@ def main():
     config["lr_scheduler"]["cosine_T_max"] = args.epochs
     scheduler = create_scheduler(optimizer, config, args.epochs)
     
-    # Create GradScaler for AMP (needed before loading checkpoint)
-    scaler = None
-    amp_config = config.get("amp", {})
-    use_amp = amp_config.get("enabled", True)
-    if use_amp:
-        scaler = torch.amp.GradScaler('cuda')
-
-
     # Load checkpoint if resuming
-    start_epoch = 0
+    start_epoch = 1
+    start_global_step = 0
     best_scores = {
         'dg_mIoU': -1.0,
         'xbd_iou_destroyed': -1.0,
@@ -990,12 +1229,10 @@ def main():
         
         # Auto-load step checkpoint if:
         # 1. --step-checkpoint flag is set, OR
-        # 2. Step checkpoint is newer than latest.pth (indicates interrupted epoch), OR
-        # 3. No explicit --resume or --resume-latest flag is set
+        # 2. Step checkpoint is newer than latest.pth (indicates interrupted epoch)
         should_auto_load = (
             args.step_checkpoint or
-            (step_mtime > latest_mtime) or
-            (not args.resume and not args.resume_latest)
+            (step_mtime > latest_mtime)
         )
         
         if should_auto_load:
@@ -1004,16 +1241,18 @@ def main():
                 step_checkpoint_path,
                 model,
                 optimizer,
-                scheduler,
-                scaler
+                scheduler
             )
+            start_epoch = resume_step_state.get("epoch", start_epoch)
+            start_global_step = resume_step_state.get("global_step", start_global_step)
             print(f"  Will resume from step checkpoint (ignoring --resume/--resume-latest if provided)")
         else:
             print(f"  [SKIPPING] Step checkpoint exists but explicit --resume/--resume-latest takes precedence")
         print(f"{'='*60}\n")
 
     # Load from latest checkpoint if requested (and no step checkpoint loaded)
-    if args.resume_latest and resume_step_state is None:
+    auto_resume_latest = resume_active and (not args.resume and not args.resume_latest)
+    if (args.resume_latest or auto_resume_latest) and resume_step_state is None:
         latest_path = resolve_latest_checkpoint(
             checkpoints_base,
             run_name=args.run_name,
@@ -1029,12 +1268,13 @@ def main():
                     latest_path,
                     model,
                     optimizer,
-                    scheduler,
-                    scaler
+                    scheduler
                 )
+                start_epoch = resume_step_state.get("epoch", start_epoch)
+                start_global_step = resume_step_state.get("global_step", start_global_step)
                 print("  Will resume from step checkpoint")
             else:
-                start_epoch, best_scores = load_checkpoint(
+                start_epoch, best_scores, start_global_step = load_checkpoint(
                     latest_path,
                     model,
                     optimizer,
@@ -1045,7 +1285,7 @@ def main():
 
     # Load from regular checkpoint if resuming (and no step checkpoint found)
     if args.resume and resume_step_state is None:
-        start_epoch, best_scores = load_checkpoint(
+        start_epoch, best_scores, start_global_step = load_checkpoint(
             Path(args.resume),
             model,
             optimizer,
@@ -1054,6 +1294,10 @@ def main():
         # Adjust num_epochs if resuming
         if start_epoch >= args.epochs:
             print(f"  Warning: Starting epoch {start_epoch} >= total epochs {args.epochs}")
+
+    # Final resume sanity warnings (warn and continue)
+    if resume_active and start_epoch > args.epochs:
+        print(f"  [WARN] start_epoch ({start_epoch}) > args.epochs ({args.epochs})")
     
     # Create early stopping
     print("\nConfiguring early stopping...")
@@ -1066,16 +1310,24 @@ def main():
     
     # Save config and arguments
     print("\nSaving configuration...")
-    save_config(config, args, checkpoint_dir)
+    save_config(config, args, checkpoint_dir, resume_active=resume_active)
     
     # Print training summary
-    print_training_summary(config, args, gpu_config, checkpoint_dir, use_curriculum, warmup_epochs)
+    print_training_summary(
+        config,
+        args,
+        gpu_config,
+        checkpoint_dir,
+        use_curriculum,
+        warmup_epochs,
+        start_epoch=start_epoch,
+        start_global_step=start_global_step,
+        resume_active=resume_active,
+    )
     
     # Extract training parameters
     training_config = config.get("training", {})
     max_grad_norm = training_config.get("max_grad_norm", 1.0)
-    amp_config = config.get("amp", {})
-    use_amp = amp_config.get("enabled", True)
     
     # Clear GPU cache before training
     if torch.cuda.is_available():
@@ -1112,17 +1364,18 @@ def main():
             save_combined_during_warmup=False,
             dg_class_weights=dg_class_weights,
             max_grad_norm=max_grad_norm,
-            use_amp=use_amp,
             scheduler=scheduler,
             early_stopping=early_stopping,
             logger=logger,
             max_val_steps=args.max_val_steps,
             config=config,
             uncertainty_mtl=uncertainty_mtl,
-            scaler=scaler,
             step_checkpoint_enabled=args.step_checkpoint,
             step_checkpoint_interval=args.step_checkpoint_interval,
             resume_step_state=resume_step_state,
+            start_epoch=start_epoch,
+            start_global_step=start_global_step,
+            best_scores=best_scores,
         )
         
         # Final memory check

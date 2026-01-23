@@ -64,16 +64,26 @@ w_lc: 1.0    # Weight for land cover loss
 w_dmg: 1.0   # Weight for damage loss
 
 # Loss Function Types
-# Options: "ce_dice" (default), "ce_dice_focal", "advanced"
+# Options: "ce_dice" (default), "ce_dice_focal", "ce_dice_lovasz", "advanced"
 # - "ce_dice": CE + Dice loss (basic, stable)
 # - "ce_dice_focal": CE + Dice + Focal loss (good for imbalanced data)
+# - "ce_dice_lovasz": CE + Dice + Lovász (Lovász can be ramped for Stage B)
 # - "advanced": Uses UnifiedFocal + TopKDice + Lovász (experimental)
 loss_type_lc: "ce_dice"      # DeepGlobe loss type
 loss_type_dmg: "ce_dice_focal"  # xBD loss type (Focal helps with rare Destroyed class)
 
+# Stage-aware loss overrides (if set, these take precedence over loss_type_* during training)
+# Stage A (Warmup): DeepGlobe-only by default
+warmup_loss_type_lc: "ce_dice"      # Recommended: weighted CE + Dice for stability
+warmup_loss_type_dmg: "ce_dice"     # Not used in Stage A (DG-only), kept for completeness
+# Stage B (Multi-task): use a stronger loss once predictions stabilize
+stage_b_loss_type_lc: "ce_dice_lovasz"
+stage_b_loss_type_dmg: "ce_dice_lovasz"
+
 # Advanced Losses Flag (convenience flag to enable advanced losses for both datasets)
-# PRODUCTION DEFAULT: Enabled for optimal performance with UnifiedFocal + TopKDice + Lovász
-use_advanced_losses: true  # Set true to use UnifiedFocal + TopKDice + Lovász for both tasks
+# NOTE: Default OFF for stability. Enable only after baseline training is healthy.
+# Advanced losses (UnifiedFocal + TopKDice + Lovász) can cause instability early in training.
+use_advanced_losses: false  # Set true to use UnifiedFocal + TopKDice + Lovász for both tasks
 
 # Focal Loss Parameters
 focal_alpha: 0.25
@@ -89,6 +99,13 @@ dice_weight: 0.5             # Weight for Dice loss component
 
 # Advanced Losses (used when loss_type_* = "advanced")
 advanced_losses:
+  # CrossEntropy anchor (prevents early collapse on imbalanced classes)
+  use_ce: true
+  ce_weight: 0.5
+  ce_label_smoothing: 0.0
+  # Scale advanced components by epoch (CE stays anchored)
+  scale_by_epoch: false
+
   # UnifiedFocalLoss parameters
   use_unified_focal: true
   unified_focal_alpha: 0.25
@@ -105,6 +122,22 @@ advanced_losses:
   use_lovasz: true
   lovasz_classes: "present"    # "all" or "present"
   lovasz_weight: 0.3           # Weight in combined loss
+  
+  # Delayed enabling (for stability - don't use advanced losses until baseline converges)
+  # Set enable_after_epochs > 0 to use simple CE+Dice initially, then switch to advanced
+  enable_after_epochs: 0       # Start using advanced losses from epoch N (0 = immediately)
+  warmup_ramp_epochs: 0        # Gradually ramp advanced loss weights over N epochs (0 = no ramp)
+  initial_weight_scale: 0.1    # Starting scale during warmup ramp (0.1 = 10% weight)
+
+# ============================================================================
+# CE + DICE + LOVASZ CONFIGURATION (Stage-B friendly)
+# ============================================================================
+
+ce_dice_lovasz:
+  lovasz_weight: 0.3           # Base weight for Lovász component
+  lovasz_classes: "present"    # "all" or "present"
+  ramp_epochs: 4               # Ramp Lovász from initial_scale to 1.0 over N epochs
+  initial_scale: 0.0           # Start Lovász at 0.0 for Stage B entry
 
 # ============================================================================
 # UNCERTAINTY-WEIGHTED MULTI-TASK LEARNING
@@ -120,17 +153,41 @@ uncertainty_mtl:
   init_log_var: 0.0           # Initial log variance (0.0 = equal weights)
 
 # ============================================================================
+# STAGE-B DEBUGGING OPTIONS
+# ============================================================================
+# Use these options to diagnose Stage-B stalling or task interference.
+# These settings OVERRIDE the normal multi-task training behavior.
+# Only enable for diagnosis - not for production training.
+
+stage_b_debug:
+  enabled: false               # Master switch for debug mode
+  
+  # Force disable uncertainty MTL (use fixed weights instead)
+  # Useful to determine if learned weights are causing issues
+  force_disable_uncertainty_mtl: false
+  
+  # Override xBD task weight (lower = less xBD influence)
+  # Set to a value like 0.3-0.5 to reduce xBD's impact during Stage-B
+  # Set to null to use normal weight
+  w_dmg_override: null
+  
+  # Task ratio: how many DG batches per xBD batch
+  # "1:1" = default alternating
+  # "2:1" = 2 DG batches then 1 xBD batch (reduces xBD frequency)
+  # null = use default alternating behavior
+  task_ratio: null
+
+# ============================================================================
 # GPU AUTO-CONFIGURATION
 # ============================================================================
 
 gpu:
   auto_detect: true             # Enable automatic GPU detection and configuration
   # Memory-based batch size configuration (if auto_detect is true):
-  # - 20+ GB VRAM: batch_size=24 (RTX 3090, A100, RTX 4090)
-  # - 10+ GB VRAM: batch_size=16 (RTX 3080, RTX 4070)
+  # - 20+ GB VRAM: batch_size=12 (RTX 3090, A100, RTX 4090)
+  # - 10+ GB VRAM: batch_size=12 (RTX 3080, RTX 4070)
   # - 6+ GB VRAM: batch_size=8 (RTX 3060, RTX 4060)
   # - <6 GB VRAM: batch_size=4 (fallback)
-  # AMP is automatically enabled for CUDA devices
 
 # ============================================================================
 # MODEL CONFIGURATION
@@ -216,7 +273,7 @@ xbd_weight_scheme: "log_inv"      # Options: "log_inv" or "inv_norm"
 xbd_weight_k: 1.02                # Parameter for log_inv scheme
 xbd_weight_clip: 5.0              # Max class weight cap
 xbd_use_focal_alpha: false        # Optional: use class weights as focal alpha
-xbd_label_smoothing: 0.1          # Keep label smoothing for stability
+xbd_label_smoothing: 0.0          # Disabled by default for diagnosis (can cause issues with rare classes)
 
 # ============================================================================
 # CURRICULUM TRAINING CONFIGURATION
@@ -226,7 +283,10 @@ xbd_label_smoothing: 0.1          # Keep label smoothing for stability
 # Stage A (warm-up): DeepGlobe-only training for N epochs
 # Stage B: Multi-task alternating DG/xBD training
 use_curriculum: true              # Enable curriculum training
-warmup_epochs: 2                 # Number of warm-up epochs (Stage A)
+# CURRICULUM WARMUP: Number of DG-only epochs before multi-task training
+# NOTE: This is different from lr_scheduler.warmup_epochs (LR warmup)!
+curriculum_warmup_epochs: 2       # Number of DG-only epochs (Stage A) - renamed for clarity
+warmup_epochs: 2                 # DEPRECATED: Use curriculum_warmup_epochs instead (kept for backward compatibility)
 warmup_steps_per_epoch: null     # Optional override for DG-only epoch length (null = full epoch)
 validate_xbd_during_warmup: false # Run xBD validation during warm-up (default: false)
 save_combined_during_warmup: false # Save combined checkpoint during warm-up (default: false)
@@ -237,8 +297,8 @@ save_combined_during_warmup: false # Save combined checkpoint during warm-up (de
 
 optimizer:
   type: "adamw"            # Options: "adamw", "adam", "sgd"
-  lr: 5e-5                # Learning rate (reduced from 3e-4 for stability with advanced losses)
-  weight_decay: 1e-4      # Weight decay
+  lr: 1.0e-4              # Learning rate (raised from 5e-5 for faster convergence; grad clipping prevents instability)
+  weight_decay: 1.0e-4    # Weight decay
   adamw_betas: [0.9, 0.999]  # Adam/AdamW beta parameters
   adamw_eps: 1.0e-8       # Adam/AdamW epsilon
   sgd_momentum: 0.9       # SGD momentum (only used if type="sgd")
@@ -256,8 +316,13 @@ lr_scheduler:
   cosine_T_max: 100       # Maximum number of epochs for cosine annealing
   cosine_eta_min: 1.0e-6  # Minimum learning rate
 
-  # Warmup parameters (applies to all scheduler types)
-  warmup_epochs: 2        # Number of warmup epochs (linear warmup from warmup_start_lr to lr) - Reduced for 10 epoch training
+  # LR WARMUP: Linear learning rate warmup (different from curriculum warmup!)
+  # NOTE: This warmup applies during ALL epochs, including curriculum Stage A.
+  # If curriculum_warmup_epochs=2 and lr_warmup_epochs=2, then:
+  #   - Epoch 0-1: DG-only + LR ramping from warmup_start_lr to lr
+  #   - Epoch 2+: Multi-task + LR at full lr
+  lr_warmup_epochs: 2     # Number of LR warmup epochs (linear ramp from warmup_start_lr to lr)
+  warmup_epochs: 2        # DEPRECATED: Use lr_warmup_epochs instead (kept for backward compatibility)
   warmup_start_lr: 1.0e-6 # Starting learning rate for warmup
 
   # ReduceLROnPlateau parameters (type="plateau")
@@ -279,14 +344,6 @@ lr_scheduler:
 training:
   max_grad_norm: 1.0      # Maximum gradient norm for clipping (null to disable)
   gradient_accumulation_steps: 1  # Number of steps to accumulate gradients (1 = disabled)
-
-# ============================================================================
-# MIXED PRECISION TRAINING
-# ============================================================================
-
-amp:
-  enabled: true           # Enable Automatic Mixed Precision (FP16) training
-  # Critical for <8GB VRAM: reduces memory usage by ~50% and speeds up training by 20-30%
 
 # ============================================================================
 # EARLY STOPPING CONFIGURATION

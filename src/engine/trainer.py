@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
-from typing import Dict, Optional, Tuple, Any, Callable
+from typing import Dict, Optional, Tuple, Any, Callable, List
 import os
 import time
 from pathlib import Path
@@ -114,6 +114,338 @@ def _log_tensor_stats(pbar: Optional[tqdm], name: str, tensor: Optional[torch.Te
             )
     except Exception as exc:
         _log_step_message(pbar, f"[DEBUG] {name}: failed to compute stats ({exc})")
+
+
+
+def _check_loss_finite(loss: torch.Tensor, loss_name: str, step: int, pbar=None) -> bool:
+    """Check if loss is finite, log details if not.
+    
+    Returns:
+        True if loss is finite, False if NaN/Inf detected
+    """
+    if torch.isfinite(loss):
+        return True
+    
+    _log_step_message(
+        pbar,
+        f"[NaN] {loss_name} is non-finite at step {step}: value={loss.item() if loss.numel() == 1 else 'tensor'}"
+    )
+    return False
+
+
+def get_advanced_loss_scale(epoch: int, config: Optional[Dict] = None) -> float:
+    """Get the scale factor for advanced losses based on epoch.
+    
+    This implements delayed enabling with optional warmup ramp:
+    - Before enable_after_epochs: return 0.0 (use baseline loss)
+    - During warmup_ramp_epochs: linearly ramp from initial_weight_scale to 1.0
+    - After warmup: return 1.0 (full advanced loss)
+    
+    Args:
+        epoch: Current training epoch (0-indexed)
+        config: Config dict with advanced_losses section
+    
+    Returns:
+        Scale factor in [0.0, 1.0]
+    """
+    if config is None:
+        return 1.0
+    
+    adv_cfg = config.get("advanced_losses", {})
+    enable_after = adv_cfg.get("enable_after_epochs", 0)
+    ramp_epochs = adv_cfg.get("warmup_ramp_epochs", 0)
+    initial_scale = adv_cfg.get("initial_weight_scale", 0.1)
+    
+    # Before enabling epoch: use baseline loss
+    if epoch < enable_after:
+        return 0.0
+    
+    # Calculate epochs since advanced loss was enabled
+    epochs_since_enable = epoch - enable_after
+    
+    # During warmup ramp: linear interpolation
+    if ramp_epochs > 0 and epochs_since_enable < ramp_epochs:
+        progress = epochs_since_enable / ramp_epochs
+        scale = initial_scale + (1.0 - initial_scale) * progress
+        return scale
+    
+    # After warmup: full weight
+    return 1.0
+
+
+def should_use_advanced_loss(epoch: int, config: Optional[Dict] = None) -> bool:
+    """Check if advanced losses should be used for this epoch.
+    
+    Args:
+        epoch: Current training epoch (0-indexed)
+        config: Config dict
+    
+    Returns:
+        True if advanced losses should be used (scale > 0)
+    """
+    return get_advanced_loss_scale(epoch, config) > 0.0
+
+
+def get_lovasz_ramp_scale(stage_b_epoch_idx: int, config: Optional[Dict] = None) -> float:
+    """Get Lovasz scale factor for CE+Dice+Lovasz ramping in Stage B.
+
+    Args:
+        stage_b_epoch_idx: Stage B epoch index (0-based)
+        config: Config dict with ce_dice_lovasz section
+
+    Returns:
+        Scale factor in [0.0, 1.0]
+    """
+    if config is None:
+        return 1.0
+    lovasz_cfg = config.get("ce_dice_lovasz", {})
+    ramp_epochs = int(lovasz_cfg.get("ramp_epochs", 0) or 0)
+    initial_scale = float(lovasz_cfg.get("initial_scale", 0.0) or 0.0)
+
+    if ramp_epochs <= 0:
+        return 1.0
+    if stage_b_epoch_idx < 0:
+        return 0.0
+    if stage_b_epoch_idx >= ramp_epochs:
+        return 1.0
+
+    progress = stage_b_epoch_idx / ramp_epochs
+    return initial_scale + (1.0 - initial_scale) * progress
+
+
+def apply_lovasz_ramp(
+    loss_fn: nn.Module,
+    epoch: int,
+    warmup_epochs: int,
+    config: Optional[Dict] = None,
+    task_label: Optional[str] = None,
+    log_fn: Optional[Callable[[str], None]] = None
+):
+    """Apply Lovasz ramp for CE+Dice+Lovasz loss functions."""
+    if config is None or loss_fn is None:
+        return
+    if not hasattr(loss_fn, "set_lovasz_scale"):
+        return
+    stage_b_epoch_idx = epoch - warmup_epochs - 1
+    scale = get_lovasz_ramp_scale(stage_b_epoch_idx, config)
+    loss_fn.set_lovasz_scale(scale)
+    if log_fn is not None:
+        label = task_label or "loss"
+        log_fn(f"[LovaszRamp] {label} scale set to {scale:.4f}")
+
+
+def apply_advanced_loss_scale(
+    loss_fn: nn.Module,
+    epoch: int,
+    config: Optional[Dict] = None,
+    task_label: Optional[str] = None,
+    log_fn: Optional[Callable[[str], None]] = None
+):
+    """Apply epoch-based scaling to advanced loss components (if enabled).
+    
+    This keeps CE anchored while scaling UnifiedFocal/TopKDice/Lovasz.
+    """
+    if config is None or loss_fn is None:
+        return
+    adv_cfg = config.get("advanced_losses", {})
+    if not adv_cfg.get("scale_by_epoch", False):
+        return
+    if not hasattr(loss_fn, "set_advanced_scale"):
+        return
+    # train loop uses 1-indexed epoch; helper expects 0-indexed
+    epoch_idx = max(0, epoch - 1)
+    scale = get_advanced_loss_scale(epoch_idx, config)
+    loss_fn.set_advanced_scale(scale)
+    if log_fn is not None:
+        label = task_label or "loss"
+        log_fn(f"[AdvancedLoss] {label} components scale set to {scale:.4f}")
+
+
+def _resolve_stage_loss_config(config: Optional[Dict], stage: str) -> Optional[Dict]:
+    """Resolve loss config for a specific stage without mutating base config."""
+    if config is None:
+        return None
+    cfg = dict(config)
+    stage = stage.lower()
+
+    if stage == "warmup":
+        stage_lc = config.get("warmup_loss_type_lc")
+        stage_dmg = config.get("warmup_loss_type_dmg")
+    else:
+        stage_lc = config.get("stage_b_loss_type_lc")
+        stage_dmg = config.get("stage_b_loss_type_dmg")
+
+    if stage_lc is not None:
+        cfg["loss_type_lc"] = stage_lc
+    if stage_dmg is not None:
+        cfg["loss_type_dmg"] = stage_dmg
+
+    # If stage overrides are provided, prevent use_advanced_losses from forcing "advanced"
+    if stage_lc is not None or stage_dmg is not None:
+        use_advanced = (cfg.get("loss_type_lc") == "advanced" or cfg.get("loss_type_dmg") == "advanced")
+        cfg["use_advanced_losses"] = use_advanced
+
+    return cfg
+
+
+def log_encoder_grad_norm(model, task: str, pbar=None) -> Optional[float]:
+    """Log gradient norm for encoder after a task's backward pass.
+    
+    This helps detect multi-task interference where one task dominates
+    gradient updates to the shared encoder.
+    
+    Args:
+        model: The multi-task model with an .encoder attribute
+        task: Task name for logging ("DG" or "xBD")
+        pbar: Progress bar for logging
+    
+    Returns:
+        Gradient norm value (float) or None if no gradients available
+    """
+    # Get encoder parameters with gradients
+    encoder = getattr(model, 'encoder', None)
+    if encoder is None:
+        return None
+    
+    encoder_params = [p for p in encoder.parameters() if p.grad is not None]
+    
+    if not encoder_params:
+        return None
+    
+    # Compute total gradient norm across all encoder parameters
+    total_norm = torch.norm(
+        torch.stack([torch.norm(p.grad.detach().float()) for p in encoder_params])
+    ).item()
+    
+    _log_step_message(pbar, f"[GradNorm] {task} encoder: {total_norm:.4f}")
+    
+    return total_norm
+
+
+class GradientNormTracker:
+    """Track gradient norms per task over time.
+    
+    Useful for detecting:
+    - Task dominance (one task has much larger gradients)
+    - Gradient explosion/vanishing
+    - Training dynamics changes
+    """
+    
+    def __init__(self):
+        self.dg_norms = []
+        self.xbd_norms = []
+    
+    def update(self, task: str, norm: float):
+        """Record a gradient norm observation."""
+        if task.upper() == "DG":
+            self.dg_norms.append(norm)
+        else:
+            self.xbd_norms.append(norm)
+    
+    def get_summary(self) -> str:
+        """Get summary of gradient norms for end of epoch."""
+        lines = []
+        
+        if self.dg_norms:
+            import statistics
+            dg_mean = statistics.mean(self.dg_norms)
+            dg_max = max(self.dg_norms)
+            dg_min = min(self.dg_norms)
+            lines.append(f"DG encoder grads: mean={dg_mean:.4f}, min={dg_min:.4f}, max={dg_max:.4f}")
+        
+        if self.xbd_norms:
+            import statistics
+            xbd_mean = statistics.mean(self.xbd_norms)
+            xbd_max = max(self.xbd_norms)
+            xbd_min = min(self.xbd_norms)
+            lines.append(f"xBD encoder grads: mean={xbd_mean:.4f}, min={xbd_min:.4f}, max={xbd_max:.4f}")
+        
+        if self.dg_norms and self.xbd_norms:
+            # Task ratio - helps detect imbalance
+            dg_mean = statistics.mean(self.dg_norms)
+            xbd_mean = statistics.mean(self.xbd_norms)
+            if xbd_mean > 0:
+                ratio = dg_mean / xbd_mean
+                lines.append(f"DG/xBD grad ratio: {ratio:.2f}")
+                if ratio > 5.0:
+                    lines.append("[WARN] DG gradients much larger - possible task dominance!")
+                elif ratio < 0.2:
+                    lines.append("[WARN] xBD gradients much larger - possible task dominance!")
+        
+        return "\n  ".join(lines) if lines else "No gradient data"
+    
+    def reset(self):
+        """Reset for new epoch."""
+        self.dg_norms = []
+        self.xbd_norms = []
+
+
+def _log_prediction_distribution(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    task: str,
+    step: int,
+    num_classes: int,
+    ignore_index: Optional[int] = None,
+    pbar=None,
+    collapse_threshold: float = 0.90
+) -> bool:
+    """Log prediction vs GT class distribution, detect collapse.
+    
+    Args:
+        logits: Model output [B, C, H, W]
+        target: Ground truth [B, H, W]
+        task: Task name for logging
+        step: Current step
+        num_classes: Number of classes
+        ignore_index: Class to ignore (e.g., 6 for DeepGlobe)
+        pbar: Progress bar for logging
+        collapse_threshold: Threshold for collapse warning (default 0.90 = 90%)
+    
+    Returns:
+        True if collapse detected (one class > threshold), False otherwise
+    """
+    with torch.no_grad():
+        pred = torch.argmax(logits, dim=1)  # [B, H, W]
+        
+        # Flatten predictions
+        pred_flat = pred.flatten()
+        target_flat = target.flatten()
+        
+        # Filter ignore_index from GT distribution
+        if ignore_index is not None:
+            valid_mask = target_flat != ignore_index
+            target_valid = target_flat[valid_mask]
+        else:
+            target_valid = target_flat
+        
+        # Compute distributions
+        pred_dist = torch.bincount(pred_flat, minlength=num_classes)
+        gt_dist = torch.bincount(target_valid.clamp(min=0, max=num_classes-1), minlength=num_classes)
+        
+        # Check for collapse
+        pred_total = pred_dist.sum().float()
+        if pred_total > 0:
+            pred_pct = pred_dist.float() / pred_total
+            max_pct = pred_pct.max().item()
+            dominant_class = pred_pct.argmax().item()
+            
+            if max_pct > collapse_threshold:
+                _log_step_message(
+                    pbar,
+                    f"[COLLAPSE WARN] {task} step {step}: class {dominant_class} = {max_pct:.1%} of predictions!"
+                )
+                _log_step_message(pbar, f"  Pred dist: {pred_dist.tolist()}")
+                _log_step_message(pbar, f"  GT dist:   {gt_dist.tolist()}")
+                return True
+            else:
+                # Normal distribution logging (verbose, can be made conditional)
+                _log_step_message(
+                    pbar,
+                    f"[PredDist] {task} step {step}: max={max_pct:.1%} (class {dominant_class})"
+                )
+        
+        return False
 
 
 def print_sampling_diagnostics(dg_train: DataLoader, xbd_train: DataLoader, config: Optional[Dict] = None):
@@ -251,10 +583,33 @@ def print_loss_diagnostics(loss_fn: nn.Module, task: str, config: Optional[Dict]
             print(f"    Min/Max/Mean: {w.min().item():.4f} / {w.max().item():.4f} / {w.mean().item():.4f}")
         else:
             print(f"  CE class weights: DISABLED (uniform)")
+
+    # Handle CE + Dice + Lovasz
+    elif loss_class == "CEDiceLovaszLoss":
+        components = ["CE (weight=1.0)"]
+        if hasattr(loss_fn, 'dice_weight'):
+            components.append(f"Dice (weight={loss_fn.dice_weight})")
+        if hasattr(loss_fn, 'lovasz_weight'):
+            components.append(f"Lovasz (weight={loss_fn.lovasz_weight})")
+        print(f"  Components: {' + '.join(components)}")
+        if hasattr(loss_fn, 'lovasz_scale') and loss_fn.lovasz_scale != 1.0:
+            print(f"  Lovasz scale: {loss_fn.lovasz_scale:.4f}")
+        if hasattr(loss_fn, 'label_smoothing') and loss_fn.label_smoothing > 0:
+            print(f"  CE label smoothing: {loss_fn.label_smoothing}")
+        if hasattr(loss_fn, 'ce_weight') and loss_fn.ce_weight is not None:
+            w = loss_fn.ce_weight
+            print(f"  CE class weights: ENABLED")
+            print(f"    Shape: {w.shape}")
+            print(f"    Values: {w.tolist()}")
+            print(f"    Min/Max/Mean: {w.min().item():.4f} / {w.max().item():.4f} / {w.mean().item():.4f}")
+        else:
+            print(f"  CE class weights: DISABLED (uniform)")
     
     # Handle AdvancedLoss
     elif loss_class == "AdvancedLoss":
         components = []
+        if hasattr(loss_fn, 'use_ce') and loss_fn.use_ce:
+            components.append(f"CE (weight={getattr(loss_fn, 'ce_weight', 0.0)})")
         if hasattr(loss_fn, 'unified_focal') and loss_fn.unified_focal is not None:
             components.append(f"UnifiedFocal (weight={loss_fn.unified_focal_weight})")
         if hasattr(loss_fn, 'topk_dice') and loss_fn.topk_dice is not None:
@@ -262,8 +617,21 @@ def print_loss_diagnostics(loss_fn: nn.Module, task: str, config: Optional[Dict]
         if hasattr(loss_fn, 'lovasz') and loss_fn.lovasz is not None:
             components.append(f"Lovasz (weight={loss_fn.lovasz_weight})")
         print(f"  Components: {' + '.join(components) if components else 'NONE'}")
-        print(f"  CE class weights: NOT SUPPORTED (AdvancedLoss ignores class weights!)")
-        print(f"  WARNING: If dg_use_class_weights=True in config, weights are IGNORED!")
+        if hasattr(loss_fn, 'advanced_scale') and loss_fn.advanced_scale != 1.0:
+            print(f"  Advanced components scale: {loss_fn.advanced_scale:.4f}")
+        if hasattr(loss_fn, 'use_ce') and loss_fn.use_ce:
+            if hasattr(loss_fn, 'ce_label_smoothing') and loss_fn.ce_label_smoothing > 0:
+                print(f"  CE label smoothing: {loss_fn.ce_label_smoothing}")
+            if hasattr(loss_fn, 'ce_class_weights') and loss_fn.ce_class_weights is not None:
+                w = loss_fn.ce_class_weights
+                print(f"  CE class weights: ENABLED")
+                print(f"    Shape: {w.shape}")
+                print(f"    Values: {w.tolist()}")
+                print(f"    Min/Max/Mean: {w.min().item():.4f} / {w.max().item():.4f} / {w.mean().item():.4f}")
+            else:
+                print(f"  CE class weights: DISABLED (uniform)")
+        else:
+            print(f"  CE anchor: DISABLED (AdvancedLoss without CE)")
     
     else:
         print(f"  Unknown loss class - no detailed diagnostics available")
@@ -280,6 +648,112 @@ def print_loss_diagnostics(loss_fn: nn.Module, task: str, config: Optional[Dict]
     print(f"{'='*60}\n")
 
 
+def log_first_batch_sampling_breakdown(
+    batch_data: Tuple,
+    dataloader: DataLoader,
+    task: str,
+    rare_class_ids: Optional[List[int]] = None,
+    pbar=None
+):
+    """Log sampling breakdown for the first batch of an epoch.
+    
+    This helps verify that the sampler is working as intended by showing:
+    - Sample indices distribution
+    - Rare class pixel density in the batch
+    - OHEM sampler blend weights (if applicable)
+    
+    Args:
+        batch_data: Tuple of (images, masks) or (images, masks, indices)
+        dataloader: The DataLoader used to generate this batch
+        task: Task name ("DG" or "xBD")
+        rare_class_ids: List of class IDs considered "rare"
+        pbar: Progress bar for logging
+    """
+    # Extract batch info
+    if len(batch_data) == 3:
+        images, masks, indices = batch_data
+    else:
+        images, masks = batch_data
+        indices = None
+    
+    batch_size = images.shape[0]
+    
+    _log_step_message(pbar, f"\n[Sampling Breakdown] {task} First Batch")
+    _log_step_message(pbar, f"  Batch size: {batch_size}")
+    
+    # Log sample indices if available
+    if indices is not None:
+        if len(indices) <= 8:
+            _log_step_message(pbar, f"  Sample indices: {indices.tolist() if hasattr(indices, 'tolist') else list(indices)}")
+        else:
+            _log_step_message(pbar, f"  Sample indices (first 8): {indices[:8].tolist() if hasattr(indices, 'tolist') else list(indices[:8])}")
+    
+    # Check OHEM sampler info
+    ohem = getattr(dataloader, 'ohem_sampler', None)
+    if ohem is not None:
+        blend = ohem.blend_weights
+        _log_step_message(
+            pbar,
+            f"  OHEM blend: rare={blend.get('rare', 0):.1%}, ohem={blend.get('ohem', 0):.1%}, random={blend.get('random', 0):.1%}"
+        )
+        current_batch = getattr(ohem, "current_batch", getattr(ohem, "batch_count", None))
+        if current_batch is not None:
+            _log_step_message(
+                pbar,
+                f"  OHEM current batch: {current_batch}/{ohem.warmup_batches} (warmup)"
+            )
+        
+        # External probs info
+        if ohem.external_probs is not None:
+            ext = ohem.external_probs
+            _log_step_message(pbar, f"  Rare probs: min={ext.min():.4f}, max={ext.max():.4f}, mean={ext.mean():.4f}")
+    else:
+        _log_step_message(pbar, f"  Sampler: Standard (no OHEM)")
+    
+    # Compute rare class pixel density in the batch
+    if rare_class_ids is not None and len(rare_class_ids) > 0:
+        with torch.no_grad():
+            total_pixels = masks.numel()
+            rare_pixels = 0
+            for cls_id in rare_class_ids:
+                rare_pixels += (masks == cls_id).sum().item()
+            
+            rare_pct = 100.0 * rare_pixels / max(1, total_pixels)
+            _log_step_message(
+                pbar,
+                f"  Rare class pixels: {rare_pixels}/{total_pixels} ({rare_pct:.2f}%) [classes: {rare_class_ids}]"
+            )
+    
+    # Compute full class distribution in batch
+    with torch.no_grad():
+        # Determine num_classes and ignore_index based on task
+        if task.upper() == "DG":
+            num_classes = 7
+            ignore_index = 6
+        else:  # xBD
+            num_classes = 5
+            ignore_index = None
+        
+        mask_flat = masks.flatten()
+        
+        # Filter ignore_index if needed
+        if ignore_index is not None:
+            valid_mask = mask_flat != ignore_index
+            mask_valid = mask_flat[valid_mask]
+        else:
+            mask_valid = mask_flat
+        
+        if len(mask_valid) > 0:
+            class_dist = torch.bincount(mask_valid.clamp(min=0, max=num_classes-1), minlength=num_classes)
+            class_pct = class_dist.float() / class_dist.sum() * 100.0
+            
+            # Format distribution nicely
+            dist_str = ", ".join([f"c{i}:{class_pct[i]:.1f}%" for i in range(num_classes)])
+            _log_step_message(pbar, f"  Class dist: {dist_str}")
+    
+    _log_step_message(pbar, "")
+
+
 def train_one_epoch_dg_only(
     model: MultiTaskSegmentationModel,
     dg_train: DataLoader,
@@ -288,7 +762,6 @@ def train_one_epoch_dg_only(
     device: torch.device,
     max_steps: Optional[int] = None,
     max_grad_norm: Optional[float] = None,
-    scaler: Optional[Any] = None,
     # Step checkpoint parameters
     step_checkpoint_manager: Optional['StepCheckpointManager'] = None,
     epoch: int = 0,
@@ -307,7 +780,6 @@ def train_one_epoch_dg_only(
         device: Device to train on
         max_steps: Maximum number of training steps. If None, uses len(dg_train)
         max_grad_norm: Maximum gradient norm for clipping (None to disable)
-        scaler: GradScaler for AMP (None to disable)
         step_checkpoint_manager: Optional manager for step-level checkpointing
         epoch: Current epoch number (for step checkpoint)
         start_step: Step to start from (for mid-epoch resumption)
@@ -329,6 +801,11 @@ def train_one_epoch_dg_only(
     dg_iter_count = 0
     dg_losses = []
 
+    # Safeguard: clamp start_step to epoch length
+    if start_step >= max_steps:
+        print(f"  [WARN] start_step ({start_step}) >= max_steps ({max_steps}); clamping to last step")
+        start_step = max(0, max_steps - 1)
+
     # Skip batches if resuming mid-epoch
     if start_step > 0:
         print(f"  [Resuming] Skipping first {start_step} batches...")
@@ -342,10 +819,15 @@ def train_one_epoch_dg_only(
                 dg_iter_count += 1
 
     # Calculate remaining steps
-    remaining_steps = max_steps - start_step
+    remaining_steps = max(0, max_steps - start_step)
 
     # Progress bar for training steps
-    pbar = tqdm(range(remaining_steps), desc="Training (DG-only)", unit="step", ncols=100)
+    pbar = tqdm(
+        range(remaining_steps),
+        desc=f"Training (DG-only) | Epoch {epoch}",
+        unit="step",
+        ncols=100
+    )
 
     # Check if OHEM is enabled
     dg_ohem = getattr(dg_train, 'ohem_sampler', None)
@@ -380,6 +862,15 @@ def train_one_epoch_dg_only(
             images, masks = batch_data
             indices = None
         
+        # Log sampling breakdown for first batch of each epoch
+        if step == 0:
+            # DeepGlobe rare classes: e.g., rangeland (2), water (5) 
+            log_first_batch_sampling_breakdown(
+                batch_data, dg_train, "DG", 
+                rare_class_ids=[2, 5],  # Can be configured
+                pbar=pbar
+            )
+        
         # 2. Data Transfer to GPU
         transfer_start = time.time()
         images = images.to(device)
@@ -413,33 +904,20 @@ def train_one_epoch_dg_only(
 
         # 3. Forward Pass
         forward_start = time.time()
-        if scaler is not None:
-            with torch.amp.autocast('cuda'):
-                logits = model.forward('deepglobe', images)
-                loss = dg_loss_fn(logits, masks)
-            # If AMP produced non-finite logits, skip step to avoid fp32 OOM.
-            if not torch.isfinite(logits).all():
-                non_finite_count = (~torch.isfinite(logits)).sum().item()
-                _log_step_message(
-                    pbar,
-                    f"[WARN] Non-finite DG logits at step {actual_step} "
-                    f"(count={non_finite_count}); skipping step to avoid fp32 OOM."
-                )
-                optimizer.zero_grad(set_to_none=True)
-                if scaler is not None:
-                    scaler.update()
-                del logits, loss
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                continue
-        else:
-            logits = model.forward('deepglobe', images)
-            loss = dg_loss_fn(logits, masks)
+        logits = model.forward('deepglobe', images)
+        loss = dg_loss_fn(logits, masks)
         
         # Synchronize GPU before timing
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         forward_time = time.time() - forward_start
+
+        # Log prediction distribution every 50 steps to detect collapse
+        if actual_step % 50 == 0:
+            _log_prediction_distribution(
+                logits, masks, "DG", actual_step,
+                num_classes=7, ignore_index=6, pbar=pbar
+            )
 
         # Check for NaN/Inf (hard error for pilot safety)
         if not torch.isfinite(loss):
@@ -482,19 +960,10 @@ def train_one_epoch_dg_only(
 
         # 4. Backward Pass
         backward_start = time.time()
-        if scaler is not None:
-            scaler.scale(loss).backward()
-            # Unscale gradients before clipping
-            if max_grad_norm is not None:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            if max_grad_norm is not None:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-            optimizer.step()
+        loss.backward()
+        if max_grad_norm is not None:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        optimizer.step()
         
         # Synchronize GPU before timing
         if torch.cuda.is_available():
@@ -515,7 +984,6 @@ def train_one_epoch_dg_only(
                 model=model,
                 optimizer=optimizer,
                 scheduler=scheduler,
-                scaler=scaler,
                 epoch=epoch,
                 step_in_epoch=actual_step,
                 global_step=current_global_step,
@@ -530,6 +998,7 @@ def train_one_epoch_dg_only(
 
         avg_dg_loss = sum(dg_losses) / len(dg_losses)
         timing_line = (
+            f"Epoch {epoch} | "
             f"DG_loss {avg_dg_loss:.4f} | "
             f"Step {actual_step} | "
             f"Total {total_time:.2f}s | "
@@ -553,6 +1022,7 @@ def train_one_epoch_dg_only(
         pbar.set_postfix_str(timing_line, refresh=True)
     
     pbar.close()
+    
     return {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
         'steps': remaining_steps,  # Steps actually executed in this call
@@ -570,7 +1040,6 @@ def train_one_epoch(
     device: torch.device,
     max_steps: Optional[int] = None,
     max_grad_norm: Optional[float] = None,
-    scaler: Optional[Any] = None,
     uncertainty_mtl: Optional[Any] = None,
     # Step checkpoint parameters
     step_checkpoint_manager: Optional['StepCheckpointManager'] = None,
@@ -579,6 +1048,8 @@ def train_one_epoch(
     global_step_offset: int = 0,
     best_scores: Optional[Dict[str, float]] = None,
     scheduler: Optional[Any] = None,
+    # Stage-B debug options
+    config: Optional[Dict] = None,
 ) -> Dict[str, float]:
     """Train for one epoch with alternating batches.
 
@@ -593,7 +1064,6 @@ def train_one_epoch(
         max_steps: Maximum number of training steps. If None, uses default:
                    2 * min(len(dg_train), len(xbd_train)) for 1:1 alternating
         max_grad_norm: Maximum gradient norm for clipping (None to disable)
-        scaler: GradScaler for AMP (None to disable)
         uncertainty_mtl: Uncertainty-weighted MTL module (None to disable)
         step_checkpoint_manager: Optional manager for step-level checkpointing
         epoch: Current epoch number (for step checkpoint)
@@ -601,12 +1071,41 @@ def train_one_epoch(
         global_step_offset: Offset for global step calculation
         best_scores: Best scores dict (for step checkpoint)
         scheduler: Learning rate scheduler (for step checkpoint)
+        config: Optional config dict for stage_b_debug options
 
     Returns:
         Dictionary with training losses and step count
     """
     model.train()
     bn_count = freeze_batchnorm(model)  # Freeze BN for small batch sizes
+
+    # =========================================================================
+    # Stage-B Debug Options
+    # =========================================================================
+    stage_b_debug = config.get("stage_b_debug", {}) if config else {}
+    debug_enabled = stage_b_debug.get("enabled", False)
+    
+    # Apply debug overrides
+    if debug_enabled:
+        print("\n[Stage-B Debug] Debug mode ENABLED")
+        
+        # Force disable uncertainty MTL if requested
+        if stage_b_debug.get("force_disable_uncertainty_mtl", False):
+            print("  [Debug] Forcing uncertainty_mtl OFF (using fixed weights)")
+            uncertainty_mtl = None
+        
+        # Get w_dmg override
+        w_dmg_override = stage_b_debug.get("w_dmg_override", None)
+        if w_dmg_override is not None:
+            print(f"  [Debug] xBD weight override: {w_dmg_override}")
+        
+        # Get task ratio
+        task_ratio = stage_b_debug.get("task_ratio", None)
+        if task_ratio is not None:
+            print(f"  [Debug] Task ratio: {task_ratio}")
+    else:
+        w_dmg_override = None
+        task_ratio = None
 
     # Set default epoch length if not provided (1:1 alternating)
     if max_steps is None:
@@ -624,6 +1123,16 @@ def train_one_epoch(
     # Check if OHEM is enabled
     dg_ohem = getattr(dg_train, 'ohem_sampler', None)
     xbd_ohem = getattr(xbd_train, 'ohem_sampler', None)
+
+    # Initialize gradient norm tracking (for multi-task dynamics monitoring)
+    grad_tracker = GradientNormTracker()
+    log_grad_norms = debug_enabled  # Only log detailed grads in debug mode
+    grad_log_frequency = 50  # Log every N steps
+
+    # Safeguard: clamp start_step to epoch length
+    if start_step >= max_steps:
+        print(f"  [WARN] start_step ({start_step}) >= max_steps ({max_steps}); clamping to last step")
+        start_step = max(0, max_steps - 1)
 
     # Skip batches if resuming mid-epoch
     if start_step > 0:
@@ -649,10 +1158,15 @@ def train_one_epoch(
                     xbd_iter_count += 1
 
     # Calculate remaining steps
-    remaining_steps = max_steps - start_step
+    remaining_steps = max(0, max_steps - start_step)
 
     # Progress bar for training steps
-    pbar = tqdm(range(remaining_steps), desc="Training", unit="step", ncols=100)
+    pbar = tqdm(
+        range(remaining_steps),
+        desc=f"Training | Epoch {epoch}",
+        unit="step",
+        ncols=100
+    )
     # Ensure Stage B timing logs don't overwrite Stage A line
     print()
 
@@ -683,6 +1197,14 @@ def train_one_epoch(
                 images, masks = batch_data
                 indices = None
 
+            # Log sampling breakdown for first DG batch of each epoch
+            if dg_iter_count == 1:
+                log_first_batch_sampling_breakdown(
+                    batch_data, dg_train, "DG", 
+                    rare_class_ids=[2, 5],  # rangeland, water
+                    pbar=pbar
+                )
+
             transfer_start = time.time()
             images = images.to(device)
             masks = masks.to(device)
@@ -704,36 +1226,28 @@ def train_one_epoch(
 
             optimizer.zero_grad()
 
-            # Forward with optional AMP (PyTorch 2.9+ API)
+            # Forward
             forward_start = time.time()
-            if scaler is not None:
-                with torch.amp.autocast('cuda'):
-                    logits = model.forward('deepglobe', images)
-                    dg_loss = dg_loss_fn(logits, masks)
+            logits = model.forward('deepglobe', images)
+            dg_loss = dg_loss_fn(logits, masks)
 
-                    # Apply uncertainty weighting if enabled
-                    if uncertainty_mtl is not None:
-                        # Clamp log_var to prevent exp() overflow/underflow with AMP float16
-                        log_var_clamped = uncertainty_mtl.log_vars[0].clamp(min=-10.0, max=10.0)
-                        # Precision = 1 / sigma^2 = exp(-log_var)
-                        precision = torch.exp(-log_var_clamped)
-                        # Weighted loss: precision * loss + 0.5 * log_var (regularization term)
-                        loss = precision * dg_loss + 0.5 * log_var_clamped
-                    else:
-                        loss = dg_loss
+            # Apply uncertainty weighting if enabled
+            if uncertainty_mtl is not None:
+                log_var_clamped = uncertainty_mtl.log_vars[0].clamp(min=-10.0, max=10.0)
+                precision = torch.exp(-log_var_clamped)
+                # Clamp intermediate weighted loss to prevent explosion before regularization
+                loss = (precision * dg_loss).clamp(max=100.0) + 0.5 * log_var_clamped
             else:
-                logits = model.forward('deepglobe', images)
-                dg_loss = dg_loss_fn(logits, masks)
-
-                # Apply uncertainty weighting if enabled
-                if uncertainty_mtl is not None:
-                    log_var_clamped = uncertainty_mtl.log_vars[0].clamp(min=-10.0, max=10.0)
-                    precision = torch.exp(-log_var_clamped)
-                    loss = precision * dg_loss + 0.5 * log_var_clamped
-                else:
-                    loss = dg_loss
+                loss = dg_loss
 
             forward_time = time.time() - forward_start
+
+            # Log prediction distribution every 50 steps to detect collapse
+            if actual_step % 50 == 0:
+                _log_prediction_distribution(
+                    logits, masks, "DG", actual_step,
+                    num_classes=7, ignore_index=6, pbar=pbar
+                )
 
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
@@ -766,21 +1280,19 @@ def train_one_epoch(
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
                 )
 
-            # Backward with optional AMP scaling
+            # Backward
             backward_start = time.time()
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                if max_grad_norm is not None:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                if max_grad_norm is not None:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                optimizer.step()
+            loss.backward()
+            if max_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            optimizer.step()
             backward_time = time.time() - backward_start
+
+            # Log gradient norms for multi-task dynamics monitoring
+            if log_grad_norms and actual_step % grad_log_frequency == 0:
+                dg_norm = log_encoder_grad_norm(model, "DG", pbar)
+                if dg_norm is not None:
+                    grad_tracker.update("DG", dg_norm)
 
             dg_losses.append(loss.item())
 
@@ -811,6 +1323,14 @@ def train_one_epoch(
                 images, masks = batch_data
                 indices = None
 
+            # Log sampling breakdown for first xBD batch of each epoch
+            if xbd_iter_count == 1:
+                log_first_batch_sampling_breakdown(
+                    batch_data, xbd_train, "xBD", 
+                    rare_class_ids=[3, 4],  # major-damage, destroyed
+                    pbar=pbar
+                )
+
             transfer_start = time.time()
             images = images.to(device)
             masks = masks.to(device)
@@ -832,36 +1352,32 @@ def train_one_epoch(
 
             optimizer.zero_grad()
 
-            # Forward with optional AMP (PyTorch 2.9+ API)
+            # Forward
             forward_start = time.time()
-            if scaler is not None:
-                with torch.amp.autocast('cuda'):
-                    logits = model.forward('xbd', images)
-                    xbd_loss = xbd_loss_fn(logits, masks)
+            logits = model.forward('xbd', images)
+            xbd_loss = xbd_loss_fn(logits, masks)
 
-                    # Apply uncertainty weighting if enabled
-                    if uncertainty_mtl is not None:
-                        # Clamp log_var to prevent exp() overflow/underflow with AMP float16
-                        log_var_clamped = uncertainty_mtl.log_vars[1].clamp(min=-10.0, max=10.0)
-                        # Precision = 1 / sigma^2 = exp(-log_var)
-                        precision = torch.exp(-log_var_clamped)
-                        # Weighted loss: precision * loss + 0.5 * log_var (regularization term)
-                        loss = precision * xbd_loss + 0.5 * log_var_clamped
-                    else:
-                        loss = xbd_loss
+            # Apply uncertainty weighting if enabled
+            if uncertainty_mtl is not None:
+                log_var_clamped = uncertainty_mtl.log_vars[1].clamp(min=-10.0, max=10.0)
+                precision = torch.exp(-log_var_clamped)
+                # Clamp intermediate weighted loss to prevent explosion before regularization
+                loss = (precision * xbd_loss).clamp(max=100.0) + 0.5 * log_var_clamped
             else:
-                logits = model.forward('xbd', images)
-                xbd_loss = xbd_loss_fn(logits, masks)
+                loss = xbd_loss
 
-                # Apply uncertainty weighting if enabled
-                if uncertainty_mtl is not None:
-                    log_var_clamped = uncertainty_mtl.log_vars[1].clamp(min=-10.0, max=10.0)
-                    precision = torch.exp(-log_var_clamped)
-                    loss = precision * xbd_loss + 0.5 * log_var_clamped
-                else:
-                    loss = xbd_loss
+            # Apply w_dmg debug override if set
+            if w_dmg_override is not None:
+                loss = w_dmg_override * loss
 
             forward_time = time.time() - forward_start
+
+            # Log prediction distribution every 50 steps to detect collapse
+            if actual_step % 50 == 0:
+                _log_prediction_distribution(
+                    logits, masks, "xBD", actual_step,
+                    num_classes=5, ignore_index=None, pbar=pbar
+                )
 
             # Check for NaN/Inf (hard error for pilot safety)
             if not torch.isfinite(loss):
@@ -894,21 +1410,19 @@ def train_one_epoch(
                     "This indicates a training instability (NaN/Inf). Check data, model, or loss function."
                 )
 
-            # Backward with optional AMP scaling
+            # Backward
             backward_start = time.time()
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                if max_grad_norm is not None:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                if max_grad_norm is not None:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                optimizer.step()
+            loss.backward()
+            if max_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            optimizer.step()
             backward_time = time.time() - backward_start
+
+            # Log gradient norms for multi-task dynamics monitoring
+            if log_grad_norms and actual_step % grad_log_frequency == 0:
+                xbd_norm = log_encoder_grad_norm(model, "xBD", pbar)
+                if xbd_norm is not None:
+                    grad_tracker.update("xBD", xbd_norm)
 
             xbd_losses.append(loss.item())
 
@@ -929,7 +1443,6 @@ def train_one_epoch(
                 model=model,
                 optimizer=optimizer,
                 scheduler=scheduler,
-                scaler=scaler,
                 epoch=epoch,
                 step_in_epoch=actual_step,
                 global_step=current_global_step,
@@ -944,6 +1457,7 @@ def train_one_epoch(
         avg_dg_loss = sum(dg_losses) / len(dg_losses) if dg_losses else 0.0
         avg_xbd_loss = sum(xbd_losses) / len(xbd_losses) if xbd_losses else 0.0
         timing_line = (
+            f"Epoch {epoch} | "
             f"DG_loss {avg_dg_loss:.4f} | "
             f"xBD_loss {avg_xbd_loss:.4f} | "
             f"Step {actual_step} | "
@@ -966,6 +1480,11 @@ def train_one_epoch(
             'task_dg_weight': weights[0],
             'task_xbd_weight': weights[1],
         }
+
+    # Log gradient norm summary if tracking was enabled
+    if log_grad_norms and (grad_tracker.dg_norms or grad_tracker.xbd_norms):
+        print(f"\n  [Gradient Norms Summary]")
+        print(f"  {grad_tracker.get_summary()}")
 
     result = {
         'dg_train_loss': sum(dg_losses) / len(dg_losses) if dg_losses else 0.0,
@@ -1227,7 +1746,6 @@ def train_multi_task(
     dg_class_weights: Optional[torch.Tensor] = None,
     # New parameters for enhanced training
     max_grad_norm: Optional[float] = None,
-    use_amp: bool = False,
     scheduler: Optional[Any] = None,
     early_stopping: Optional[Any] = None,
     logger: Optional[Any] = None,
@@ -1239,13 +1757,15 @@ def train_multi_task(
     xbd_loss_fn: Optional[nn.Module] = None,
     # Uncertainty-weighted MTL
     uncertainty_mtl: Optional[UncertaintyWeightedMTL] = None,
-    # Optional externally created AMP scaler
-    scaler: Optional[Any] = None,
     # Step checkpoint parameters
     step_checkpoint_enabled: bool = False,
     step_checkpoint_interval: int = 50,
     # Step resumption state (if resuming mid-epoch)
     resume_step_state: Optional[Dict[str, Any]] = None,
+    # Epoch-level resumption (from latest.pth)
+    start_epoch: int = 1,
+    start_global_step: int = 0,
+    best_scores: Optional[Dict[str, float]] = None,
 ) -> Dict[str, float]:
     """Main training loop for multi-task segmentation with optional curriculum training.
 
@@ -1270,7 +1790,6 @@ def train_multi_task(
         save_combined_during_warmup: Save combined checkpoint during warm-up
         dg_class_weights: Pre-computed class weights tensor for DeepGlobe CE loss
         max_grad_norm: Maximum gradient norm for clipping (None to disable)
-        use_amp: Enable Automatic Mixed Precision training
         scheduler: Learning rate scheduler instance (optional)
         early_stopping: Early stopping instance (optional)
         logger: Training logger instance (optional)
@@ -1279,10 +1798,12 @@ def train_multi_task(
         dg_loss_fn: Pre-created DeepGlobe loss function (overrides config)
         xbd_loss_fn: Pre-created xBD loss function (overrides config)
         uncertainty_mtl: Uncertainty-weighted MTL module for learnable task balancing
-        scaler: Optional AMP GradScaler instance
         step_checkpoint_enabled: Enable step-level checkpointing for power outage recovery
         step_checkpoint_interval: Save step checkpoint every N steps (default: 50)
         resume_step_state: State dict for resuming mid-epoch (from step checkpoint)
+        start_epoch: Epoch to start from when resuming from latest.pth
+        start_global_step: Global step to start from when resuming from latest.pth
+        best_scores: Best score tracking from checkpoint (optional)
 
     Returns:
         Dictionary with final best scores
@@ -1299,14 +1820,17 @@ def train_multi_task(
 
     # Initialize loss functions
     # Priority: pre-created loss_fn > config-based creation > defaults
+    warmup_cfg = _resolve_stage_loss_config(config, "warmup") if config is not None else None
+    stage_b_cfg = _resolve_stage_loss_config(config, "stage_b") if config is not None else None
+
     if dg_loss_fn is None:
         if config is not None:
-            # Create from config using factory
-            dg_loss_fn = create_loss_function("deepglobe", config, device)
-            print(f"DeepGlobe loss: {config.get('loss_type_lc', 'ce_dice')}")
+            warmup_dg_loss_fn = create_loss_function("deepglobe", warmup_cfg, device)
+            stage_b_dg_loss_fn = create_loss_function("deepglobe", stage_b_cfg, device)
+            print(f"DeepGlobe warmup loss: {warmup_cfg.get('loss_type_lc', 'ce_dice')}")
+            print(f"DeepGlobe stage B loss: {stage_b_cfg.get('loss_type_lc', 'ce_dice')}")
         else:
-            # Default: CE + 0.5*Dice (Focal OFF by default), with optional class weights
-            dg_loss_fn = DeepGlobeLoss(
+            warmup_dg_loss_fn = DeepGlobeLoss(
                 use_dice=True,
                 dice_weight=0.5,
                 use_focal=False,
@@ -1314,20 +1838,22 @@ def train_multi_task(
                 dg_use_class_weights=(dg_class_weights is not None),
                 dg_class_weights=dg_class_weights
             )
-            # Print class weights if used
+            stage_b_dg_loss_fn = warmup_dg_loss_fn
             if dg_class_weights is not None:
                 print(f"\nDG CE class weights: {dg_class_weights.tolist()}")
     else:
+        warmup_dg_loss_fn = dg_loss_fn
+        stage_b_dg_loss_fn = dg_loss_fn
         print("Using pre-created DeepGlobe loss function")
 
     if xbd_loss_fn is None:
         if config is not None:
-            # Create from config using factory
-            xbd_loss_fn = create_loss_function("xbd", config, device)
-            print(f"xBD loss: {config.get('loss_type_dmg', 'ce_dice_focal')}")
+            warmup_xbd_loss_fn = create_loss_function("xbd", warmup_cfg, device)
+            stage_b_xbd_loss_fn = create_loss_function("xbd", stage_b_cfg, device)
+            print(f"xBD warmup loss: {warmup_cfg.get('loss_type_dmg', 'ce_dice_focal')}")
+            print(f"xBD stage B loss: {stage_b_cfg.get('loss_type_dmg', 'ce_dice_focal')}")
         else:
-            # Default: CE + 0.5*Dice + 0.5*Focal (Focal ON for rare Destroyed class)
-            xbd_loss_fn = XBDLoss(
+            warmup_xbd_loss_fn = XBDLoss(
                 use_dice=True,
                 dice_weight=0.5,
                 use_focal=True,
@@ -1335,12 +1861,18 @@ def train_multi_task(
                 focal_gamma=2.0,
                 focal_alpha=None
             )
+            stage_b_xbd_loss_fn = warmup_xbd_loss_fn
     else:
+        warmup_xbd_loss_fn = xbd_loss_fn
+        stage_b_xbd_loss_fn = xbd_loss_fn
         print("Using pre-created xBD loss function")
 
     # Print detailed loss diagnostics for debugging
-    print_loss_diagnostics(dg_loss_fn, "deepglobe", config)
-    print_loss_diagnostics(xbd_loss_fn, "xbd", config)
+    print_loss_diagnostics(warmup_dg_loss_fn, "deepglobe", warmup_cfg)
+    if validate_xbd_during_warmup:
+        print_loss_diagnostics(warmup_xbd_loss_fn, "xbd", warmup_cfg)
+    print_loss_diagnostics(stage_b_dg_loss_fn, "deepglobe", stage_b_cfg)
+    print_loss_diagnostics(stage_b_xbd_loss_fn, "xbd", stage_b_cfg)
 
     # Print sampling diagnostics
     print_sampling_diagnostics(dg_train, xbd_train, config)
@@ -1373,11 +1905,6 @@ def train_multi_task(
     else:
         print("Using provided optimizer")
 
-    # Initialize GradScaler for AMP (PyTorch 2.9+ API) if not provided
-    if scaler is None and use_amp:
-        scaler = torch.amp.GradScaler('cuda')
-        print("Mixed Precision (AMP): Enabled")
-
     # Print gradient clipping status
     if max_grad_norm is not None:
         print(f"Gradient Clipping: Enabled (max_norm={max_grad_norm})")
@@ -1396,26 +1923,32 @@ def train_multi_task(
         print(f"Step Checkpoint: Enabled (every {step_checkpoint_interval} steps)")
 
     # Training loop
-    global_step = 0
-    start_epoch = 1
+    global_step = max(0, int(start_global_step))
+    start_epoch = max(1, int(start_epoch))
     start_step = 0  # For mid-epoch resumption
     resume_global_step_base = None
 
     # Initialize to -1.0 (ensures 0.0 metrics trigger first save)
-    best_scores = {
-        'dg_mIoU': -1.0,
-        'xbd_iou_destroyed': -1.0,
-        'combined': -1.0
-    }
+    if best_scores is None:
+        best_scores = {
+            'dg_mIoU': -1.0,
+            'xbd_iou_destroyed': -1.0,
+            'combined': -1.0
+        }
 
     # Handle mid-epoch resumption from step checkpoint
     if resume_step_state is not None:
-        start_epoch = resume_step_state['epoch']
-        start_step = resume_step_state['step_in_epoch'] + 1  # Resume from next step
+        start_epoch = max(1, int(resume_step_state['epoch']))
+        start_step = max(0, int(resume_step_state['step_in_epoch']) + 1)  # Resume from next step
         global_step = resume_step_state['global_step']
         resume_global_step_base = max(0, global_step - start_step)
         best_scores = resume_step_state.get('best_scores', best_scores)
         print(f"[Resuming from step checkpoint] Epoch {start_epoch}, step {start_step}")
+    elif start_epoch > 1:
+        print(f"[Resuming from checkpoint] Starting at epoch {start_epoch}")
+
+    if start_epoch > num_epochs:
+        print(f"[WARN] start_epoch ({start_epoch}) > num_epochs ({num_epochs})")
 
     # Log BN freeze status once at the start
     model.train()
@@ -1430,6 +1963,22 @@ def train_multi_task(
         else:
             epoch_global_step_offset = global_step
         is_warmup = use_curriculum and epoch <= warmup_epochs
+        if is_warmup:
+            active_dg_loss_fn = warmup_dg_loss_fn
+            active_xbd_loss_fn = warmup_xbd_loss_fn
+            active_cfg = warmup_cfg
+        else:
+            active_dg_loss_fn = stage_b_dg_loss_fn
+            active_xbd_loss_fn = stage_b_xbd_loss_fn
+            active_cfg = stage_b_cfg
+
+        # Optionally scale advanced loss components by epoch (CE stays anchored)
+        apply_advanced_loss_scale(active_dg_loss_fn, epoch, active_cfg, task_label="DG", log_fn=print)
+        apply_advanced_loss_scale(active_xbd_loss_fn, epoch, active_cfg, task_label="xBD", log_fn=print)
+        # Ramp Lovasz during Stage B for CE+Dice+Lovasz
+        if not is_warmup:
+            apply_lovasz_ramp(active_dg_loss_fn, epoch, warmup_epochs, active_cfg, task_label="DG", log_fn=print)
+            apply_lovasz_ramp(active_xbd_loss_fn, epoch, warmup_epochs, active_cfg, task_label="xBD", log_fn=print)
         
         if is_warmup:
             print(f"\n[Stage A warmup] Epoch {epoch}/{num_epochs}")
@@ -1441,8 +1990,8 @@ def train_multi_task(
                 warmup_max_steps = max_steps_per_epoch
             train_metrics = train_one_epoch_dg_only(
                 model, dg_train, optimizer,
-                dg_loss_fn, device, warmup_max_steps,
-                max_grad_norm, scaler,
+                active_dg_loss_fn, device, warmup_max_steps,
+                max_grad_norm,
                 step_checkpoint_manager=step_checkpoint_manager,
                 epoch=epoch,
                 start_step=epoch_start_step,
@@ -1468,14 +2017,14 @@ def train_multi_task(
             # Validate (DG-only or full if validate_xbd_during_warmup=True)
             if validate_xbd_during_warmup:
                 val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True,
-                                     max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn,
-                                     xbd_loss_fn=xbd_loss_fn)
+                                     max_val_steps=max_val_steps, dg_loss_fn=active_dg_loss_fn,
+                                     xbd_loss_fn=active_xbd_loss_fn)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
                       f"xBD IoU_destroyed: {val_metrics.get('xbd_iou_destroyed', -1.0):.4f}, "
                       f"xBD macro IoU: {val_metrics.get('xbd_iou_macro', -1.0):.4f}")
             else:
                 val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=False,
-                                      max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn)
+                                      max_val_steps=max_val_steps, dg_loss_fn=active_dg_loss_fn)
                 print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}")
 
             # Log validation loss during warmup if available
@@ -1514,10 +2063,23 @@ def train_multi_task(
                     if save_combined_during_warmup and combined_score > best_scores['combined']:
                         best_scores['combined'] = combined_score
 
+            # CRITICAL FIX: Step LR scheduler during Stage A warmup
+            # Without this, LR warmup never advances and LR stays at warmup_start_lr
+            if scheduler is not None:
+                # For ReduceLROnPlateau, step with DG mIoU metric during warmup
+                if hasattr(scheduler, 'patience'):  # ReduceLROnPlateau check
+                    scheduler.step(val_metrics['dg_mIoU'])
+                else:
+                    scheduler.step()
+                current_lr = optimizer.param_groups[0]['lr']
+                print(f"  Learning rate: {current_lr:.2e}")
+                if logger is not None:
+                    logger.log_learning_rate(current_lr, epoch)
+
             # Save checkpoint (single checkpoint mode - always overwrites latest.pth)
             checkpoint_manager.save_checkpoint(
-                model, optimizer, epoch, global_step, val_metrics, best_scores,
-                scheduler=scheduler, scaler=scaler
+        model, optimizer, epoch, global_step, val_metrics, best_scores,
+        scheduler=scheduler
             )
 
             # Delete step checkpoint after successful epoch completion
@@ -1530,8 +2092,8 @@ def train_multi_task(
             # Stage B: Multi-task alternating training
             train_metrics = train_one_epoch(
                 model, dg_train, xbd_train, optimizer,
-                dg_loss_fn, xbd_loss_fn, device, max_steps_per_epoch,
-                max_grad_norm, scaler, uncertainty_mtl,
+                active_dg_loss_fn, active_xbd_loss_fn, device, max_steps_per_epoch,
+                max_grad_norm, uncertainty_mtl,
                 step_checkpoint_manager=step_checkpoint_manager,
                 epoch=epoch,
                 start_step=epoch_start_step,
@@ -1564,8 +2126,8 @@ def train_multi_task(
 
             # Validate (full multi-task)
             val_metrics = validate(model, dg_val, xbd_val, device, run_xbd=True,
-                                 max_val_steps=max_val_steps, dg_loss_fn=dg_loss_fn,
-                                 xbd_loss_fn=xbd_loss_fn)
+                                 max_val_steps=max_val_steps, dg_loss_fn=active_dg_loss_fn,
+                                 xbd_loss_fn=active_xbd_loss_fn)
             
             print(f"  Val - DG mIoU: {val_metrics['dg_mIoU']:.4f}, "
                   f"xBD IoU_destroyed: {val_metrics['xbd_iou_destroyed']:.4f}, "
@@ -1630,7 +2192,7 @@ def train_multi_task(
             # Save checkpoint (single checkpoint mode - always overwrites latest.pth)
             checkpoint_manager.save_checkpoint(
                 model, optimizer, epoch, global_step, val_metrics, best_scores,
-                scheduler=scheduler, scaler=scaler
+                scheduler=scheduler
             )
 
             # Delete step checkpoint after successful epoch completion
@@ -1670,8 +2232,7 @@ class CheckpointManager:
         global_step: int,
         val_metrics: Dict[str, float],
         best_scores: Dict[str, float],
-        scheduler: Optional[Any] = None,
-        scaler: Optional[Any] = None
+        scheduler: Optional[Any] = None
     ):
         """Save checkpoint to latest.pth (overwrites previous checkpoint).
 
@@ -1683,7 +2244,6 @@ class CheckpointManager:
             val_metrics: Current validation metrics
             best_scores: Dictionary tracking best scores
             scheduler: Optional learning rate scheduler
-            scaler: Optional GradScaler for AMP
         """
         checkpoint_path = self.checkpoint_dir / 'latest.pth'
 
@@ -1698,8 +2258,6 @@ class CheckpointManager:
 
         if scheduler is not None:
             checkpoint['scheduler_state_dict'] = scheduler.state_dict()
-        if scaler is not None:
-            checkpoint['scaler_state_dict'] = scaler.state_dict()
 
         torch.save(checkpoint, checkpoint_path)
         print(f"  Saved checkpoint: latest.pth (epoch {epoch}, global_step {global_step})")
@@ -1750,7 +2308,6 @@ class StepCheckpointManager:
         model: nn.Module,
         optimizer: torch.optim.Optimizer,
         scheduler: Optional[Any],
-        scaler: Optional[Any],
         epoch: int,
         step_in_epoch: int,
         global_step: int,
@@ -1769,7 +2326,6 @@ class StepCheckpointManager:
             model: Model to save
             optimizer: Optimizer to save
             scheduler: Optional learning rate scheduler
-            scaler: Optional GradScaler for AMP
             epoch: Current epoch number
             step_in_epoch: Current step within the epoch
             global_step: Total training steps
@@ -1805,9 +2361,6 @@ class StepCheckpointManager:
 
             # Scheduler state
             'scheduler_state_dict': scheduler.state_dict() if scheduler is not None else None,
-
-            # GradScaler state (AMP)
-            'scaler_state_dict': scaler.state_dict() if scaler is not None else None,
 
             # DataLoader position (for approximate resumption)
             'dg_iter_count': dg_iter_count,

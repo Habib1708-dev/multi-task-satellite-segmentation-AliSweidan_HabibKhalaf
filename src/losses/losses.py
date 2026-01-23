@@ -16,7 +16,7 @@ Rationale for Dice + Focal Loss:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List, Tuple, Union
 import math
 
 
@@ -357,42 +357,67 @@ class DeepGlobeLoss(nn.Module):
         if self.use_focal:
             self.focal_loss = FocalLoss(gamma=focal_gamma, alpha=focal_alpha, ignore_index=6)
     
-    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, 
+        logits: torch.Tensor, 
+        target: torch.Tensor,
+        return_components: bool = False
+    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """Compute combined loss.
         
         Args:
             logits: Model output [B, 7, H, W]
             target: Ground truth [B, H, W] with values in [0..6]
+            return_components: If True, return dict with individual loss components
+                               {'ce': ..., 'dice': ..., 'focal': ..., 'total': ...}
         
         Returns:
-            Scalar loss tensor
+            If return_components=False: Scalar loss tensor
+            If return_components=True: Dict with 'ce', 'dice', 'focal', 'total' keys
         """
+        components = {}
+        
         # Guard: if all pixels are ignore_index, skip CE/Dice to avoid NaN.
         # Use a zero loss connected to logits for a valid backward pass.
         if (target != 6).sum() == 0:
-            return logits.sum() * 0.0
+            zero_loss = logits.sum() * 0.0
+            if return_components:
+                return {'ce': zero_loss, 'dice': zero_loss, 'focal': zero_loss, 'total': zero_loss}
+            return zero_loss
 
         # Use functional cross-entropy with weight parameter (device-safe via registered buffer)
         # self.ce_weight is a registered buffer, so it automatically moves with model.to(device)
         ce_loss = F.cross_entropy(logits, target, weight=self.ce_weight, ignore_index=6)
         # Clamp CE loss to prevent Inf/NaN with AMP float16
         ce_loss = ce_loss.clamp(max=100.0)
+        components['ce'] = ce_loss
         loss = ce_loss
 
         if self.use_dice:
             dice_loss = self.dice_loss(logits, target)
             # Clamp dice loss component
             dice_loss = dice_loss.clamp(max=100.0)
+            components['dice'] = dice_loss
             loss = loss + self.dice_weight * dice_loss
+        else:
+            components['dice'] = torch.tensor(0.0, device=logits.device)
 
         if self.use_focal:
             focal_loss = self.focal_loss(logits, target)
             # Clamp focal loss component
             focal_loss = focal_loss.clamp(max=100.0)
+            components['focal'] = focal_loss
             loss = loss + self.focal_weight * focal_loss
+        else:
+            components['focal'] = torch.tensor(0.0, device=logits.device)
 
         # Final safety clamp on combined loss
-        return loss.clamp(max=100.0)
+        total_loss = loss.clamp(max=100.0)
+        components['total'] = total_loss
+        
+        if return_components:
+            return components
+        return total_loss
 
 
 class XBDLoss(nn.Module):
@@ -447,16 +472,26 @@ class XBDLoss(nn.Module):
         if self.use_focal:
             self.focal_loss = FocalLoss(gamma=focal_gamma, alpha=focal_alpha, ignore_index=None)
 
-    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, 
+        logits: torch.Tensor, 
+        target: torch.Tensor,
+        return_components: bool = False
+    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """Compute combined loss.
 
         Args:
             logits: Model output [B, 5, H, W]
             target: Ground truth [B, H, W] with values in [0..4]
+            return_components: If True, return dict with individual loss components
+                               {'ce': ..., 'dice': ..., 'focal': ..., 'total': ...}
 
         Returns:
-            Scalar loss tensor
+            If return_components=False: Scalar loss tensor
+            If return_components=True: Dict with 'ce', 'dice', 'focal', 'total' keys
         """
+        components = {}
+        
         ce_loss = F.cross_entropy(
             logits,
             target,
@@ -465,22 +500,124 @@ class XBDLoss(nn.Module):
         )
         # Clamp CE loss to prevent Inf/NaN with AMP float16
         ce_loss = ce_loss.clamp(max=100.0)
+        components['ce'] = ce_loss
         loss = ce_loss
 
         if self.use_dice:
             dice_loss = self.dice_loss(logits, target)
             # Clamp dice loss component
             dice_loss = dice_loss.clamp(max=100.0)
+            components['dice'] = dice_loss
             loss = loss + self.dice_weight * dice_loss
+        else:
+            components['dice'] = torch.tensor(0.0, device=logits.device)
 
         if self.use_focal:
             focal_loss = self.focal_loss(logits, target)
             # Clamp focal loss component
             focal_loss = focal_loss.clamp(max=100.0)
+            components['focal'] = focal_loss
             loss = loss + self.focal_weight * focal_loss
+        else:
+            components['focal'] = torch.tensor(0.0, device=logits.device)
 
         # Final safety clamp on combined loss
-        return loss.clamp(max=100.0)
+        total_loss = loss.clamp(max=100.0)
+        components['total'] = total_loss
+        
+        if return_components:
+            return components
+        return total_loss
+
+
+class CEDiceLovaszLoss(nn.Module):
+    """Combined CE + Dice + Lovasz loss with optional Lovasz ramp.
+
+    Intended for Stage B once predictions are stable. Lovasz can be ramped
+    from 0.0 to full weight to avoid early instability.
+    """
+
+    def __init__(
+        self,
+        num_classes: int,
+        ignore_index: Optional[int] = None,
+        dice_weight: float = 0.5,
+        lovasz_weight: float = 0.3,
+        lovasz_classes: str = "present",
+        class_weights: Optional[torch.Tensor] = None,
+        label_smoothing: float = 0.0
+    ):
+        super().__init__()
+        self.num_classes = num_classes
+        self.ignore_index = ignore_index
+        self.dice_weight = dice_weight
+        self.lovasz_weight = lovasz_weight
+        self.label_smoothing = float(label_smoothing or 0.0)
+        self.lovasz_scale = 1.0
+
+        if class_weights is not None:
+            if not isinstance(class_weights, torch.Tensor):
+                raise TypeError(f"class_weights must be a torch.Tensor, got {type(class_weights)}")
+            if class_weights.dim() != 1 or class_weights.shape[0] != num_classes:
+                raise ValueError(f"class_weights must be shape [{num_classes}], got {class_weights.shape}")
+            self.register_buffer("ce_weight", class_weights)
+        else:
+            self.ce_weight = None
+
+        self.dice_loss = SoftDiceLoss(ignore_index=ignore_index, smooth=1e-4)
+        from .lovasz import LovaszSoftmaxLoss
+        self.lovasz = LovaszSoftmaxLoss(classes=lovasz_classes, ignore_index=ignore_index)
+
+    def set_lovasz_scale(self, scale: float):
+        """Set scaling factor for Lovasz component (0.0..1.0)."""
+        try:
+            scale_value = float(scale)
+        except Exception as exc:
+            raise TypeError(f"lovasz_scale must be a float, got {scale}") from exc
+        self.lovasz_scale = max(0.0, scale_value)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        target: torch.Tensor,
+        return_components: bool = False
+    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
+        components = {}
+        loss = torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
+
+        if self.ignore_index is not None and (target != self.ignore_index).sum() == 0:
+            zero_loss = logits.sum() * 0.0
+            if return_components:
+                return {'ce': zero_loss, 'dice': zero_loss, 'lovasz': zero_loss, 'total': zero_loss}
+            return zero_loss
+
+        ce_loss = F.cross_entropy(
+            logits,
+            target,
+            weight=self.ce_weight,
+            ignore_index=self.ignore_index if self.ignore_index is not None else -100,
+            label_smoothing=self.label_smoothing
+        )
+        ce_loss = ce_loss.clamp(max=100.0)
+        components['ce'] = ce_loss
+        loss = loss + ce_loss
+
+        dice_loss = self.dice_loss(logits, target).clamp(max=100.0)
+        components['dice'] = dice_loss
+        loss = loss + self.dice_weight * dice_loss
+
+        if self.lovasz is not None and self.lovasz_scale > 0.0:
+            lovasz_loss = self.lovasz(logits, target).clamp(max=100.0)
+            components['lovasz'] = lovasz_loss
+            loss = loss + (self.lovasz_weight * self.lovasz_scale) * lovasz_loss
+        else:
+            components['lovasz'] = torch.tensor(0.0, device=logits.device)
+
+        total_loss = loss.clamp(max=100.0)
+        components['total'] = total_loss
+        if return_components:
+            return components
+        return total_loss
 
 
 # =============================================================================
@@ -564,9 +701,10 @@ class UnifiedFocalLoss(nn.Module):
         negative_weight = probs ** (self.gamma * self.delta)  # [B, C, H, W]
 
         # Compute log probabilities (clamped for numerical stability with AMP float16)
-        # Using 1e-4 instead of 1e-7 to prevent extreme log values that cause gradient overflow
-        log_probs = torch.log(probs.clamp(min=1e-4))
-        log_1_minus_probs = torch.log((1.0 - probs).clamp(min=1e-4))
+        # Using 1e-5 with max bound to prevent extreme log values that cause gradient overflow
+        # log(1e-5) = -11.5, which is less extreme than log(1e-4) = -9.2
+        log_probs = torch.log(probs.clamp(min=1e-5, max=1.0))
+        log_1_minus_probs = torch.log((1.0 - probs).clamp(min=1e-5, max=1.0))
 
         # Compute loss per pixel per class
         # Positive: -alpha * (1-p)^gamma * log(p)
@@ -792,7 +930,7 @@ class UncertaintyWeightedMTL(nn.Module):
 
 
 class AdvancedLoss(nn.Module):
-    """Advanced composite loss combining UnifiedFocal, TopKDice, and Lovász.
+    """Advanced composite loss combining CE, UnifiedFocal, TopKDice, and Lovász.
 
     This loss provides state-of-the-art performance for semantic segmentation
     by combining three complementary loss functions:
@@ -802,7 +940,7 @@ class AdvancedLoss(nn.Module):
     3. LovászSoftmaxLoss: Direct IoU optimization for metric alignment
 
     Combined loss:
-        L = w_focal * L_unified_focal + w_topk * L_topk_dice + w_lovasz * L_lovasz
+        L = w_ce * L_ce + w_focal * L_unified_focal + w_topk * L_topk_dice + w_lovasz * L_lovasz
 
     This loss should be used for fine-tuning after initial convergence with
     simpler losses (CE + Dice), or when dealing with challenging datasets
@@ -811,6 +949,10 @@ class AdvancedLoss(nn.Module):
     Args:
         num_classes: Number of classes
         ignore_index: Class to ignore in loss computation
+        use_ce: Whether to include CrossEntropy anchor term
+        ce_weight: Weight for CrossEntropy term
+        ce_class_weights: Optional class weights for CE (tensor length = num_classes)
+        ce_label_smoothing: Optional label smoothing for CE (xBD only)
         use_unified_focal: Whether to include UnifiedFocalLoss
         unified_focal_alpha: Alpha for UnifiedFocalLoss
         unified_focal_gamma: Gamma for UnifiedFocalLoss
@@ -828,6 +970,10 @@ class AdvancedLoss(nn.Module):
         self,
         num_classes: int,
         ignore_index: Optional[int] = None,
+        use_ce: bool = True,
+        ce_weight: float = 0.5,
+        ce_class_weights: Optional[torch.Tensor] = None,
+        ce_label_smoothing: float = 0.0,
         use_unified_focal: bool = True,
         unified_focal_alpha: float = 0.25,
         unified_focal_gamma: float = 2.0,
@@ -846,14 +992,30 @@ class AdvancedLoss(nn.Module):
         self.ignore_index = ignore_index
 
         # Store weights
+        self.use_ce = use_ce
+        self.ce_weight = ce_weight
         self.unified_focal_weight = unified_focal_weight
         self.topk_dice_weight = topk_dice_weight
         self.lovasz_weight = lovasz_weight
+        self.advanced_scale = 1.0
 
         # Initialize loss components
+        self.ce_label_smoothing = float(ce_label_smoothing or 0.0)
         self.unified_focal = None
         self.topk_dice = None
         self.lovasz = None
+
+        if self.use_ce:
+            if ce_class_weights is not None:
+                if not isinstance(ce_class_weights, torch.Tensor):
+                    raise TypeError(f"ce_class_weights must be a torch.Tensor, got {type(ce_class_weights)}")
+                if ce_class_weights.dim() != 1 or ce_class_weights.shape[0] != num_classes:
+                    raise ValueError(
+                        f"ce_class_weights must be shape [{num_classes}], got {ce_class_weights.shape}"
+                    )
+                self.register_buffer("ce_class_weights", ce_class_weights)
+            else:
+                self.ce_class_weights = None
 
         if use_unified_focal:
             self.unified_focal = UnifiedFocalLoss(
@@ -877,36 +1039,95 @@ class AdvancedLoss(nn.Module):
                 ignore_index=ignore_index
             )
 
-    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def set_advanced_scale(self, scale: float):
+        """Set scaling factor for advanced components (focal/dice/lovasz only)."""
+        try:
+            scale_value = float(scale)
+        except Exception as exc:
+            raise TypeError(f"advanced_scale must be a float, got {scale}") from exc
+        self.advanced_scale = max(0.0, scale_value)
+
+    def forward(
+        self, 
+        logits: torch.Tensor, 
+        target: torch.Tensor,
+        return_components: bool = False
+    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """Compute combined advanced loss.
 
         Args:
             logits: Model output [B, C, H, W]
             target: Ground truth [B, H, W] with class indices
+            return_components: If True, return dict with individual loss components
+                               {'unified_focal': ..., 'topk_dice': ..., 'lovasz': ..., 'total': ...}
 
         Returns:
-            Scalar loss tensor
+            If return_components=False: Scalar loss tensor
+            If return_components=True: Dict with loss component keys
         """
+        components = {}
         loss = torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
 
+        if self.use_ce:
+            if self.ignore_index is not None and (target != self.ignore_index).sum() == 0:
+                ce_loss = logits.sum() * 0.0
+            else:
+                ce_loss = F.cross_entropy(
+                    logits,
+                    target,
+                    weight=self.ce_class_weights,
+                    ignore_index=self.ignore_index if self.ignore_index is not None else -100,
+                    label_smoothing=self.ce_label_smoothing
+                )
+                ce_loss = ce_loss.clamp(max=100.0)
+            components['ce'] = ce_loss
+            loss = loss + self.ce_weight * ce_loss
+        else:
+            components['ce'] = torch.tensor(0.0, device=logits.device)
+
+        advanced_scale = self.advanced_scale
+
         if self.unified_focal is not None:
-            focal_loss = self.unified_focal(logits, target)
-            # Clamp each component to prevent Inf/NaN with AMP float16
-            focal_loss = focal_loss.clamp(max=100.0)
-            loss = loss + self.unified_focal_weight * focal_loss
+            if advanced_scale > 0.0:
+                focal_loss = self.unified_focal(logits, target)
+                # Clamp each component to prevent Inf/NaN with AMP float16
+                focal_loss = focal_loss.clamp(max=100.0)
+                components['unified_focal'] = focal_loss
+                loss = loss + (self.unified_focal_weight * advanced_scale) * focal_loss
+            else:
+                components['unified_focal'] = torch.tensor(0.0, device=logits.device)
+        else:
+            components['unified_focal'] = torch.tensor(0.0, device=logits.device)
 
         if self.topk_dice is not None:
-            topk_loss = self.topk_dice(logits, target)
-            topk_loss = topk_loss.clamp(max=100.0)
-            loss = loss + self.topk_dice_weight * topk_loss
+            if advanced_scale > 0.0:
+                topk_loss = self.topk_dice(logits, target)
+                topk_loss = topk_loss.clamp(max=100.0)
+                components['topk_dice'] = topk_loss
+                loss = loss + (self.topk_dice_weight * advanced_scale) * topk_loss
+            else:
+                components['topk_dice'] = torch.tensor(0.0, device=logits.device)
+        else:
+            components['topk_dice'] = torch.tensor(0.0, device=logits.device)
 
         if self.lovasz is not None:
-            lovasz_loss = self.lovasz(logits, target)
-            lovasz_loss = lovasz_loss.clamp(max=100.0)
-            loss = loss + self.lovasz_weight * lovasz_loss
+            if advanced_scale > 0.0:
+                lovasz_loss = self.lovasz(logits, target)
+                lovasz_loss = lovasz_loss.clamp(max=100.0)
+                components['lovasz'] = lovasz_loss
+                loss = loss + (self.lovasz_weight * advanced_scale) * lovasz_loss
+            else:
+                components['lovasz'] = torch.tensor(0.0, device=logits.device)
+        else:
+            components['lovasz'] = torch.tensor(0.0, device=logits.device)
 
         # Final safety clamp on combined loss
-        return loss.clamp(max=100.0)
+        total_loss = loss.clamp(max=100.0)
+        components['total'] = total_loss
+        
+        if return_components:
+            return components
+        return total_loss
 
 
 def create_loss_function(
@@ -928,9 +1149,41 @@ def create_loss_function(
         ValueError: If task or loss_type is not recognized
     """
     task = task.lower()
+    
+    # =========================================================================
+    # VALIDATION: Check for loss configuration ambiguity
+    # =========================================================================
+    use_advanced_flag = config.get("use_advanced_losses", False)
+    loss_type_lc = config.get("loss_type_lc", "ce_dice").lower()
+    loss_type_dmg = config.get("loss_type_dmg", "ce_dice_focal").lower()
+    
+    # Check for conflicting configuration
+    if use_advanced_flag:
+        if task == "deepglobe" and loss_type_lc != "advanced":
+            print(f"[WARN] use_advanced_losses=True but loss_type_lc='{loss_type_lc}'. "
+                  f"Overriding to 'advanced'. Set loss_type_lc='advanced' explicitly to silence this warning.")
+        if task == "xbd" and loss_type_dmg != "advanced":
+            print(f"[WARN] use_advanced_losses=True but loss_type_dmg='{loss_type_dmg}'. "
+                  f"Overriding to 'advanced'. Set loss_type_dmg='advanced' explicitly to silence this warning.")
+    
+    # Check for class weights + advanced loss conflict
+    dg_use_class_weights = config.get("dg_use_class_weights", False)
+    xbd_use_class_weights = config.get("xbd_use_class_weights", False)
+    
+    effective_loss_type_lc = "advanced" if use_advanced_flag else loss_type_lc
+    effective_loss_type_dmg = "advanced" if use_advanced_flag else loss_type_dmg
+    
+    adv_cfg = config.get("advanced_losses", {})
+    adv_use_ce = adv_cfg.get("use_ce", True)
+    if task == "deepglobe" and effective_loss_type_lc == "advanced" and dg_use_class_weights and not adv_use_ce:
+        print("[WARN] AdvancedLoss CE anchor is disabled, so dg_use_class_weights=True will be IGNORED. "
+              "Enable advanced_losses.use_ce or use loss_type_lc='ce_dice'/'ce_dice_focal' for class weights.")
+    if task == "xbd" and effective_loss_type_dmg == "advanced" and xbd_use_class_weights and not adv_use_ce:
+        print("[WARN] AdvancedLoss CE anchor is disabled, so xbd_use_class_weights=True will be IGNORED. "
+              "Enable advanced_losses.use_ce or use loss_type_dmg='ce_dice'/'ce_dice_focal' for class weights.")
 
     if task == "deepglobe":
-        loss_type = config.get("loss_type_lc", "ce_dice")
+        loss_type = effective_loss_type_lc
         ignore_index = 6  # DeepGlobe ignore class
         num_classes = 7
         # Get class weights if available
@@ -943,7 +1196,7 @@ def create_loss_function(
                 device=device
             )
     elif task == "xbd":
-        loss_type = config.get("loss_type_dmg", "ce_dice_focal")
+        loss_type = effective_loss_type_dmg
         ignore_index = None  # xBD has no ignore class
         num_classes = 5
         dg_class_weights = None
@@ -982,6 +1235,32 @@ def create_loss_function(
                 label_smoothing=config.get("xbd_label_smoothing", 0.1)
             )
 
+    elif loss_type == "ce_dice_lovasz":
+        # CE + Dice + Lovasz loss (with optional Lovasz ramp)
+        ce_dice_lovasz_cfg = config.get("ce_dice_lovasz", {})
+        lovasz_weight = ce_dice_lovasz_cfg.get("lovasz_weight", 0.3)
+        lovasz_classes = ce_dice_lovasz_cfg.get("lovasz_classes", "present")
+        if task == "deepglobe":
+            return CEDiceLovaszLoss(
+                num_classes=num_classes,
+                ignore_index=ignore_index,
+                dice_weight=config.get("dice_weight", 0.5),
+                lovasz_weight=lovasz_weight,
+                lovasz_classes=lovasz_classes,
+                class_weights=dg_class_weights,
+                label_smoothing=0.0
+            )
+        else:  # xbd
+            return CEDiceLovaszLoss(
+                num_classes=num_classes,
+                ignore_index=ignore_index,
+                dice_weight=config.get("dice_weight", 0.5),
+                lovasz_weight=lovasz_weight,
+                lovasz_classes=lovasz_classes,
+                class_weights=xbd_class_weights,
+                label_smoothing=config.get("xbd_label_smoothing", 0.1)
+            )
+
     elif loss_type == "ce_dice_focal":
         # CE + Dice + Focal loss
         if task == "deepglobe":
@@ -1012,9 +1291,16 @@ def create_loss_function(
     elif loss_type == "advanced":
         # Advanced loss with UnifiedFocal + TopKDice + Lovász
         adv_config = config.get("advanced_losses", {})
+        ce_label_smoothing = float(adv_config.get("ce_label_smoothing", 0.0) or 0.0)
+        if task == "xbd" and ce_label_smoothing == 0.0:
+            ce_label_smoothing = float(config.get("xbd_label_smoothing", 0.0) or 0.0)
         return AdvancedLoss(
             num_classes=num_classes,
             ignore_index=ignore_index,
+            use_ce=adv_config.get("use_ce", True),
+            ce_weight=adv_config.get("ce_weight", 0.5),
+            ce_class_weights=dg_class_weights if task == "deepglobe" else xbd_class_weights,
+            ce_label_smoothing=ce_label_smoothing,
             use_unified_focal=adv_config.get("use_unified_focal", True),
             unified_focal_alpha=adv_config.get("unified_focal_alpha", 0.25),
             unified_focal_gamma=adv_config.get("unified_focal_gamma", 2.0),

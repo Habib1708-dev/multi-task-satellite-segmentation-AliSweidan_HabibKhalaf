@@ -3,7 +3,7 @@ GPU Utilities for automatic hardware detection and configuration.
 
 This module provides functions to:
 - Detect available GPU memory
-- Auto-configure batch size and AMP settings based on hardware
+- Auto-configure batch size based on hardware
 - Apply GPU-optimized settings to training configuration
 """
 
@@ -13,8 +13,8 @@ from typing import Dict, Any, Optional
 
 # Memory thresholds for batch size configuration (in GB)
 GPU_MEMORY_THRESHOLDS = {
-    'high': {'memory_gb': 20, 'batch_size': 18},     # RTX 3090, A100, etc.
-    'medium': {'memory_gb': 10, 'batch_size': 16},   # RTX 3080, RTX 4070, etc.
+    'high': {'memory_gb': 20, 'batch_size': 12},     # RTX 3090, A100, etc.
+    'medium': {'memory_gb': 10, 'batch_size': 12},   # RTX 3080, RTX 4070, etc.
     'low': {'memory_gb': 6, 'batch_size': 8},        # RTX 5060, RTX 3060, etc.
     'minimal': {'memory_gb': 0, 'batch_size': 4},    # Fallback for small GPUs
 }
@@ -89,7 +89,7 @@ def get_gpu_config(device: Optional[torch.device] = None) -> Dict[str, Any]:
     """
     Detect GPU memory and return optimal training settings.
 
-    Automatically determines the best batch_size and AMP settings based on
+    Automatically determines the best batch_size based on
     available GPU memory to maximize training efficiency while avoiding OOM.
 
     Args:
@@ -98,7 +98,6 @@ def get_gpu_config(device: Optional[torch.device] = None) -> Dict[str, Any]:
     Returns:
         Dictionary containing:
         - batch_size: Recommended batch size for this GPU
-        - amp_enabled: Whether to enable Automatic Mixed Precision
         - gpu_memory_gb: Total GPU memory in GB
         - gpu_name: Name of the GPU
         - memory_tier: Classification tier (high/medium/low/minimal/cpu)
@@ -110,7 +109,6 @@ def get_gpu_config(device: Optional[torch.device] = None) -> Dict[str, Any]:
     if device.type != 'cuda' or not torch.cuda.is_available():
         return {
             'batch_size': 4,
-            'amp_enabled': False,
             'gpu_memory_gb': 0,
             'gpu_name': 'CPU',
             'memory_tier': 'cpu'
@@ -134,12 +132,8 @@ def get_gpu_config(device: Optional[torch.device] = None) -> Dict[str, Any]:
         batch_size = GPU_MEMORY_THRESHOLDS['minimal']['batch_size']
         memory_tier = 'minimal'
 
-    # AMP is always beneficial on CUDA for memory savings
-    amp_enabled = True
-
     return {
         'batch_size': batch_size,
-        'amp_enabled': amp_enabled,
         'gpu_memory_gb': gpu_memory_gb,
         'gpu_name': gpu_info['name'],
         'memory_tier': memory_tier
@@ -156,7 +150,7 @@ def apply_gpu_config(
     Apply GPU-detected settings to a configuration dictionary.
 
     This function modifies the config in-place and returns it. It sets
-    batch_size and AMP settings based on detected GPU capabilities.
+    batch_size settings based on detected GPU capabilities.
 
     Args:
         config: Training configuration dictionary to modify
@@ -188,7 +182,6 @@ def apply_gpu_config(
         print(f"  VRAM: {gpu_settings['gpu_memory_gb']:.1f} GB")
         print(f"  Memory Tier: {gpu_settings['memory_tier']}")
         print(f"  Recommended Batch Size: {gpu_settings['batch_size']}")
-        print(f"  AMP Enabled: {gpu_settings['amp_enabled']}")
         print(f"{'='*60}\n")
 
     # Apply batch size settings
@@ -199,12 +192,6 @@ def apply_gpu_config(
         config['batch_size_lc'] = gpu_settings['batch_size']
     if override or 'batch_size_dmg' not in config:
         config['batch_size_dmg'] = gpu_settings['batch_size']
-
-    # Apply AMP settings
-    if 'amp' not in config:
-        config['amp'] = {}
-    if override or 'enabled' not in config['amp']:
-        config['amp']['enabled'] = gpu_settings['amp_enabled']
 
     # Store detected GPU info in config for reference
     config['_gpu_detected'] = gpu_settings
@@ -229,7 +216,7 @@ def print_gpu_summary(device: Optional[torch.device] = None) -> None:
     if not gpu_info['is_available']:
         print("  No CUDA GPU available. Running on CPU.")
         print("  Recommended batch size: 4")
-        print("  AMP: Disabled (CPU)")
+        print("  Precision: FP32 (CPU)")
     else:
         print(f"  Device: {gpu_info['name']}")
         print(f"  Device Index: {gpu_info['device_index']}")
@@ -240,7 +227,6 @@ def print_gpu_summary(device: Optional[torch.device] = None) -> None:
         print("RECOMMENDED SETTINGS")
         print("-" * 60)
         print(f"  Batch Size: {gpu_config['batch_size']}")
-        print(f"  AMP (Mixed Precision): {gpu_config['amp_enabled']}")
         print(f"  Memory Tier: {gpu_config['memory_tier']}")
 
     print("=" * 60 + "\n")
@@ -250,8 +236,7 @@ def estimate_memory_usage(
     batch_size: int,
     image_size: int = 512,
     num_classes: int = 7,
-    encoder: str = 'resnet50',
-    amp_enabled: bool = True
+    encoder: str = 'resnet50'
 ) -> Dict[str, float]:
     """
     Estimate GPU memory usage for given training parameters.
@@ -264,7 +249,6 @@ def estimate_memory_usage(
         image_size: Input image size (assumes square images)
         num_classes: Number of output classes
         encoder: Encoder type ('resnet50' or 'efficientnet_b4')
-        amp_enabled: Whether AMP is enabled
 
     Returns:
         Dictionary with estimated memory usage in GB for:
@@ -284,9 +268,9 @@ def estimate_memory_usage(
     total_params = encoder_params.get(encoder, 25.6) + decoder_params
 
     # Memory per parameter (bytes)
-    # FP32: 4 bytes, FP16 (AMP): 2 bytes for activations
-    param_bytes = 4  # Parameters always FP32
-    activation_bytes = 2 if amp_enabled else 4
+    # FP32: 4 bytes for activations
+    param_bytes = 4
+    activation_bytes = 4
 
     # Model parameters memory (GB)
     model_memory = (total_params * 1e6 * param_bytes) / (1024 ** 3)
@@ -322,5 +306,5 @@ if __name__ == "__main__":
     print("-" * 40)
 
     for batch_size in [4, 8, 16, 24]:
-        mem = estimate_memory_usage(batch_size=batch_size, amp_enabled=True)
+        mem = estimate_memory_usage(batch_size=batch_size)
         print(f"Batch size {batch_size}: ~{mem['total']:.1f} GB estimated")
