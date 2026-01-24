@@ -34,20 +34,6 @@ from src.data.preprocessing.preprocess_deepglobe import (
 )
 
 
-def find_all_image_mask_pairs(data_dir: Path, split: str) -> List[Tuple[str, str]]:
-    """
-    Find all image-mask pairs in a given split directory.
-    
-    Args:
-        data_dir: Path to the DeepGlobe dataset root
-        split: Split name ('train', 'valid', 'test')
-        
-    Returns:
-        List of tuples: [(image_path, mask_path), ...]
-    """
-    return find_deepglobe_image_pairs(data_dir, split)
-
-
 def process_single_image(
     image_path: str,
     mask_path: str,
@@ -217,7 +203,7 @@ def process_deepglobe_dataset(
         print(f"{'='*70}")
         
         # Find all image-mask pairs
-        pairs = find_all_image_mask_pairs(data_dir, split)
+        pairs = find_deepglobe_image_pairs(data_dir, split)
         print(f"Found {len(pairs)} image-mask pairs in {split} split")
         
         if not pairs:
