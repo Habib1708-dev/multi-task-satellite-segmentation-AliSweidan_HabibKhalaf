@@ -376,10 +376,12 @@ Normalization stats are computed by the stats scripts below.
 **Key Functions**
 - `compute_deepglobe_stats(...)`, `compute_xbd_stats(...)`: read metadata and images.  
 - `main()`: writes `normalization_stats.json`.
+They are used in A.Normalize within the transform pipeline to mathematically center and scale pixel values (subtract mean, divide by std) so the model receives consistent, zero-centered inputs for faster and more stable training.
 
 ### `src/data/stats/verify_norm_stats.py`
 **Purpose**: Sanity‑check normalization stats.  
 **Status**: Active **manual** utility.
+It verifies the results by loading the JSON file and asserting that the stored mean and standard deviation arrays have the correct shape and number of channels (3 for DeepGlobe, 6 for xBD).
 
 ---
 
@@ -390,34 +392,62 @@ Normalization stats are computed by the stats scripts below.
 **Status**: Active (used in `create_dataloaders()`).
 
 **Key Class**
-- `BucketBatchSampler`: enforces per‑batch ratios + optional destroyed boost.
+- `BucketBatchSampler`: Enforces per-batch ratios:
+  - **Empty**: 10%
+  - **Building**: 60%
+  - **Damage**: 30%
+  - **Destroyed Boost**: 50% (increases probability of picking 'destroyed' tiles within the damage bucket). Inside the Damage Bucket
 
 ### `src/data/sampling/ohem_sampler.py`
 **Purpose**: Online Hard Example Mining for batch selection.  
 **Status**: Active when `ohem.enabled` is true.
 
 **Key Classes**
-- `OHEMBatchSampler`: tracks loss history and samples hard batches.  
-- `OHEMPixelSampler`: pixel‑level OHEM utility (not wired into training; kept as standalone).
+- `OHEMBatchSampler`: Tracks loss history and samples hard batches.
+  - **Temperature**: 1.0 (linear preference for hard examples).
+  - **Warmup**: 100 batches (uniform sampling before OHEM starts).
+  - **Update Frequency**: Adaptive (25-100 batches depending on dataset size).
+- `OHEMPixelSampler`: pixel-level OHEM utility (not wired into training; kept as standalone).
 
 ### `src/data/sampling/rare_class_sampler.py`
-**Purpose**: Density‑aware sampling for rare classes.  
+**Purpose**: Density-aware sampling for rare classes.  
 **Status**: Active when `rare_sampling.enabled` is true.
 
-**Key Functions**
-- `compute_density_weights(...)`, `blend_probabilities(...)`: build probability vectors.  
-- `WeightedBatchSampler`: turns probabilities into batch indices.
+**Key Concepts & Mechanism**
+- **Density-Awareness**: Instead of a binary "has rare class" check, the sampler reads the exact pixel counts from the metadata. It calculates the *percentage* of the tile covered by rare classes (e.g., "Tile A is 0.5% water, Tile B is 45% water"/"Range"/"Barren").
+- **Dynamic Weighting (Bucketing)**:
+  1. The rare pixel percentage is compared against configurable "density buckets" (e.g., Bucket 1: 0-5%, Bucket 2: 5-20%, Bucket 3: >20%).
+  2. Each bucket has a specific weight multiplier (e.g., 2.0x, 4.0x, 6.0x).
+  3. **Result & Mechanism**: 
+     - These weights are normalized into a probability distribution (where all probabilities sum to 1.0).
+     - A tile with a weight of **6.0** (Bucket 3) is mathematically **6 times more likely** to be selected by the `WeightedRandomSampler` than a background tile (weight 1.0).
+     - Over an epoch, this ensures the model sees "high information" tiles (e.g., 45% rare class) significantly more often than "low information" tiles (0.5% rare class), combating class imbalance.
+
+**Key Functions (Implementation)**
+- `compute_density_weights(...)`: **(Implements the "Density-Awareness" concept)**
+  - Iterates over all tiles and calculates the percentage of rare pixels (as described in "Key Concepts" above).
+  - Assigns weights based on configurable "density buckets" (e.g., 0-1%, 1-10%, >10%).
+  - **Weights**: Typically range from **1.0** (background) to **6.0** (high density rare class).
+- `blend_probabilities(...)`: **(Combines Density + OHEM strategies)**
+  - Takes the density weights calculated above and blends them with OHEM probabilities (and uniform random probabilities).
+  - **Default Mix**: 
+    - **50% Rare** (from `compute_density_weights`): Focus on class imbalance.
+    - **30% OHEM**: Focus on hard examples (high loss).
+    - **20% Random**: Maintains dataset diversity and stability.
+- `WeightedBatchSampler`: Uses the final blended probabilities to randomly select batch indices with replacement.
 
 ### `src/data/sampling/sampling.py`
-**Purpose**: Legacy class‑imbalance logic for xBD.  
-**Status**: Partly active, partly legacy.
+**Purpose**: Core utility functions for pixel distribution parsing and legacy sampling logic.
+**Status**: Mixed (some utilities active, some legacy).
 
 **Active Utilities**
-- `parse_pixel_distribution(...)`  
-- `get_xbd_bucket(...)` (used by bucket sampler logic in `create_dataloaders()`).
+- `parse_pixel_distribution(str)`: Converts stringified dictionary from metadata CSV (e.g., `"{0: 100, 1: 50}"`) back into a Python dictionary. Used by all samplers.
+- `get_xbd_bucket(dist)`: Categorizes a tile into **Empty**, **Building**, or **Damage** buckets based on its pixel content.
+  - **Rule**: If any damage pixels exist -> **Damage**. Else if any building pixels -> **Building**. Else -> **Empty**.
+  - **Destroyed Flag**: Also checks if "destroyed" class pixels are present for the boost logic.
 
 **Legacy (not used in current training pipeline)**
-- `create_xbd_weighted_sampler(...)` and `get_xbd_sampler(...)`: kept for backward compatibility.
+- `create_xbd_weighted_sampler(...)` and `get_xbd_sampler(...)`: Older implementations of weighted sampling, now superseded by `BucketBatchSampler` and `rare_class_sampler.py`. Kept for backward compatibility or reference.
 
 ---
 
@@ -467,19 +497,25 @@ Normalization stats are computed by the stats scripts below.
 **Status**: Active.
 
 **Core Losses**
-- `SoftDiceLoss`, `FocalLoss`: building blocks.  
-- `DeepGlobeLoss`: CE + Dice (optional Focal) with ignore_index=6.  
-- `XBDLoss`: CE + Dice + Focal (no ignore index).  
-- `compute_dg_class_weights(...)`, `compute_xbd_class_weights(...)`: class‑weight helpers.
+- `SoftDiceLoss`: Optimizes the Dice coefficient directly, dealing well with class imbalance by focusing on the overlap between predicted and ground truth regions.
+- `FocalLoss`: Down-weights easy examples and focuses training on hard negatives, effectively handling extreme class imbalance (e.g., small buildings vs vast background).
+- `DeepGlobeLoss`: A composite loss (Weighted CrossEntropy + Dice) that combines pixel-wise accuracy with region-based overlap, ignoring the "unknown" class (ID 6).
+- `XBDLoss`: A composite loss (Weighted CrossEntropy + Dice + Focal) tailored for building damage, using Focal loss to specifically target hard-to-classify damage levels.
+- `compute_dg_class_weights(...)`, `compute_xbd_class_weights(...)`: Helper functions that calculate inverse frequency weights to penalize errors on rare classes more heavily.
 
 **Advanced Losses**
-- `UnifiedFocalLoss`, `TopKDiceLoss`, `AdvancedLoss`: optional “Phase‑2” losses.  
-- `UncertaintyWeightedMTL`: learns task weights for multi‑task training.  
-- `create_loss_function(...)`: factory driven by config.
+- `UnifiedFocalLoss`: A generalization of Focal Loss that treats all classes symmetrically and can handle different gamma/delta parameters per class for fine-grained control.
+- `TopKDiceLoss`: A variant of Dice loss that only computes gradients for the top-K% hardest pixels, ignoring easy regions entirely.
+- `AdvancedLoss`: A heavy-duty combination of UnifiedFocal, TopKDice, and Lovasz losses designed for maximum performance in late-stage training.
+- `UncertaintyWeightedMTL`: A multi-task learning strategy that learns to weigh each task's loss automatically based on the model's uncertainty (homoscedastic uncertainty).
+- `create_loss_function(...)`: Factory driven by config.
 
 ### `src/losses/lovasz.py`
-**Purpose**: Lovasz‑Softmax and Lovasz‑Hinge for IoU‑aligned training.  
+**Purpose**: Lovasz-Softmax and Lovasz-Hinge for IoU-aligned training.  
 **Status**: Active (used by `CEDiceLovaszLoss` and `AdvancedLoss`).
+
+**Key Loss**
+- `LovaszSoftmaxLoss`: A surrogate loss that directly optimizes the Jaccard index (IoU), which is the primary evaluation metric, rather than just pixel-wise accuracy.
 
 ---
 
