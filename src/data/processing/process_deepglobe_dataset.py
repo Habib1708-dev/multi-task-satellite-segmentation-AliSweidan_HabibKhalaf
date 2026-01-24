@@ -1,5 +1,5 @@
 """
-Main script to process the full DeepGlobe dataset with multiprocessing.
+Main script to process the full DeepGlobe dataset.
 
 This script processes all DeepGlobe images (train/val/test splits) and generates:
 - Standardized 512x512 patches in data/processed/
@@ -10,8 +10,6 @@ import os
 import sys
 from pathlib import Path
 from typing import List, Tuple, Dict
-import multiprocessing as mp
-from functools import partial
 import pandas as pd
 import numpy as np
 
@@ -34,83 +32,18 @@ from src.data.preprocessing.preprocess_deepglobe import (
 )
 
 
-def process_single_image(
-    image_path: str,
-    mask_path: str,
-    output_base: Path,
-    split: str,
-    patch_size: int = 512,
-    stride: int = 484,
-    filter_unknown: bool = True,
-    filter_unknown_threshold: float = 0.9
-) -> Dict:
+def find_all_image_mask_pairs(data_dir: Path, split: str) -> List[Tuple[str, str]]:
     """
-    Process a single image-mask pair and return metadata.
-    
-    This function is designed to be called by multiprocessing workers.
+    Find all image-mask pairs in a given split directory.
     
     Args:
-        image_path: Path to input RGB image
-        mask_path: Path to input RGB mask
-        output_base: Base output directory (data/processed/)
+        data_dir: Path to the DeepGlobe dataset root
         split: Split name ('train', 'valid', 'test')
-        patch_size: Size of each patch (default: 512)
-        stride: Stride for sliding window (default: 484)
-        filter_unknown: Whether to filter tiles with >90% Unknown pixels
-        filter_unknown_threshold: Threshold for filtering (default: 0.9)
         
     Returns:
-        Dictionary with processing results and metadata
+        List of tuples: [(image_path, mask_path), ...]
     """
-    try:
-        # Extract image ID
-        img_id = Path(image_path).stem.replace("_sat", "")
-        
-        # Create output directory structure: data/processed/deepglobe/{split}/{img_id}/
-        output_dir = output_base / "deepglobe" / split / img_id
-        
-        # Process the image pair
-        metadata = process_deepglobe_image_pair(
-            image_path=image_path,
-            mask_rgb_path=mask_path,
-            output_dir=str(output_dir),
-            patch_size=patch_size,
-            stride=stride,
-            filter_unknown=filter_unknown,
-            filter_unknown_threshold=filter_unknown_threshold
-        )
-        
-        # Calculate class distribution for this image
-        class_distribution = {}
-        for patch_info in metadata:
-            # Load mask to get class distribution
-            import cv2
-            mask = cv2.imread(patch_info['mask_path'], cv2.IMREAD_GRAYSCALE)
-            if mask is not None:
-                unique, counts = np.unique(mask, return_counts=True)
-                for class_id, count in zip(unique, counts):
-                    if class_id not in class_distribution:
-                        class_distribution[int(class_id)] = 0
-                    class_distribution[int(class_id)] += int(count)
-        
-        return {
-            'status': 'success',
-            'image_id': img_id,
-            'split': split,
-            'num_patches': len(metadata),
-            'class_distribution': class_distribution,
-            'metadata': metadata
-        }
-        
-    except Exception as e:
-        return {
-            'status': 'error',
-            'image_id': Path(image_path).stem.replace("_sat", "") if image_path else 'unknown',
-            'split': split,
-            'error': str(e),
-            'num_patches': 0,
-            'metadata': []
-        }
+    return find_deepglobe_image_pairs(data_dir, split)
 
 
 def create_master_registry(all_results: List[Dict], output_dir: Path) -> pd.DataFrame:
@@ -158,34 +91,28 @@ def process_deepglobe_dataset(
     data_dir: Path,
     output_base: Path,
     splits: List[str] = ['train', 'valid', 'test'],
-    num_workers: int = None,
     patch_size: int = 512,
     stride: int = 484,
     filter_unknown: bool = True,
     filter_unknown_threshold: float = 0.9
 ):
     """
-    Process the full DeepGlobe dataset with multiprocessing.
+    Process the full DeepGlobe dataset.
     
     Args:
         data_dir: Path to DeepGlobe dataset root (data/raw/DeepGlobe Dataset/)
         output_base: Base output directory (data/processed/)
         splits: List of splits to process (default: ['train', 'valid', 'test'])
-        num_workers: Number of parallel workers (default: CPU count)
         patch_size: Size of each patch (default: 512)
         stride: Stride for sliding window (default: 484)
         filter_unknown: Whether to filter tiles with >90% Unknown pixels
         filter_unknown_threshold: Threshold for filtering (default: 0.9)
     """
-    if num_workers is None:
-        num_workers = mp.cpu_count()
-    
     print("=" * 70)
-    print("DeepGlobe Dataset Preprocessing with Multiprocessing")
+    print("DeepGlobe Dataset Preprocessing")
     print("=" * 70)
     print(f"Data directory: {data_dir}")
     print(f"Output directory: {output_base}")
-    print(f"Number of workers: {num_workers}")
     print(f"Processing splits: {splits}")
     print("=" * 70)
     
@@ -203,33 +130,66 @@ def process_deepglobe_dataset(
         print(f"{'='*70}")
         
         # Find all image-mask pairs
-        pairs = find_deepglobe_image_pairs(data_dir, split)
+        pairs = find_all_image_mask_pairs(data_dir, split)
         print(f"Found {len(pairs)} image-mask pairs in {split} split")
         
         if not pairs:
             print(f"Skipping {split} split (no pairs found)")
             continue
         
-        # Create partial function with fixed arguments
-        process_func = partial(
-            process_single_image,
-            output_base=output_base,
-            split=split,
-            patch_size=patch_size,
-            stride=stride,
-            filter_unknown=filter_unknown,
-            filter_unknown_threshold=filter_unknown_threshold
-        )
-        
-        # Process with multiprocessing
-        print(f"Processing {len(pairs)} images with {num_workers} workers...")
-        with mp.Pool(processes=num_workers) as pool:
-            # Use tqdm for progress bar
-            results = list(tqdm(
-                pool.starmap(process_func, pairs),
-                total=len(pairs),
-                desc=f"Processing {split}"
-            ))
+        # Process sequentially using preprocessing helper
+        print(f"Processing {len(pairs)} images...")
+        results = []
+        for image_path, mask_path in tqdm(pairs, total=len(pairs), desc=f"Processing {split}"):
+            try:
+                # Extract image ID
+                img_id = Path(image_path).stem.replace("_sat", "")
+
+                # Create output directory structure: data/processed/deepglobe/{split}/{img_id}/
+                output_dir = output_base / "deepglobe" / split / img_id
+
+                # Process the image pair
+                metadata = process_deepglobe_image_pair(
+                    image_path=image_path,
+                    mask_rgb_path=mask_path,
+                    output_dir=str(output_dir),
+                    patch_size=patch_size,
+                    stride=stride,
+                    filter_unknown=filter_unknown,
+                    filter_unknown_threshold=filter_unknown_threshold
+                )
+
+                # Calculate class distribution for this image
+                class_distribution = {}
+                for patch_info in metadata:
+                    # Load mask to get class distribution
+                    import cv2
+                    mask = cv2.imread(patch_info['mask_path'], cv2.IMREAD_GRAYSCALE)
+                    if mask is not None:
+                        unique, counts = np.unique(mask, return_counts=True)
+                        for class_id, count in zip(unique, counts):
+                            if class_id not in class_distribution:
+                                class_distribution[int(class_id)] = 0
+                            class_distribution[int(class_id)] += int(count)
+
+                results.append({
+                    'status': 'success',
+                    'image_id': img_id,
+                    'split': split,
+                    'num_patches': len(metadata),
+                    'class_distribution': class_distribution,
+                    'metadata': metadata
+                })
+
+            except Exception as e:
+                results.append({
+                    'status': 'error',
+                    'image_id': Path(image_path).stem.replace("_sat", "") if image_path else 'unknown',
+                    'split': split,
+                    'error': str(e),
+                    'num_patches': 0,
+                    'metadata': []
+                })
         
         all_results.extend(results)
         
@@ -313,7 +273,6 @@ if __name__ == "__main__":
         data_dir=data_dir,
         output_base=output_base,
         splits=['train', 'valid', 'test'],
-        num_workers=None,  # Use all CPU cores
         patch_size=512,
         stride=484,
         filter_unknown=True,

@@ -78,24 +78,30 @@ Metadata/registries act as a catalog or index for your dataset, storing essentia
 
 3. `convert_deepglobe_rgb_to_class_ids(mask_rgb)`  
    - **Role**: Converts RGB mask to class IDs via LUT.  
-   - **Used by**: `process_deepglobe_image_pair()`.  
+   - **Used by**: `tile_deepglobe_image_pair()`.  
    - **Status**: Active (core conversion step).
 
-4. `extract_sliding_window_patches(image, mask, ...)`  
+4. `validate_deepglobe_mask(mask_class_ids)`  
+   - **Role**: Validates that mask contains only class IDs 0‑6.  
+   - **Used by**: Not called elsewhere in repo.  
+   - **Status**: **Not referenced** outside this file. It is a utility that can
+     still be used manually; not deprecated, but currently unused in code.
+
+5. `extract_sliding_window_patches(image, mask, ...)`  
    - **Role**: Sliding window extraction of 512×512 patches with optional
      filtering of “Unknown” pixels.  
-   - **Used by**: `process_deepglobe_image_pair()`.  
+   - **Used by**: `tile_deepglobe_image_pair()`.  
    - **Status**: Active (core tiling step).
 
-5. `process_deepglobe_image_pair(image_path, mask_rgb_path, output_dir, ...)`  
+6. `process_deepglobe_image_pair(image_path, mask_rgb_path, output_dir, ...)`  
    - **Role**: Orchestrates full preprocessing for a single image+mask pair:
      load → convert mask → tile → filter → save patches.  
    - **Used by**: `process_deepglobe_dataset.process_single_image()`.  
    - **Status**: Active (primary DeepGlobe preprocessing API).
 
-6. `find_deepglobe_image_pairs(data_dir, split)`
+7. `find_deepglobe_image_pairs(data_dir, split)`
    - **Role**: Discovers DeepGlobe image/mask pairs for a split.
-   - **Used by**: `process_deepglobe_dataset.process_deepglobe_dataset()`.
+   - **Used by**: `process_deepglobe_dataset.find_all_image_mask_pairs()`.
    - **Status**: Active (dataset discovery step).
 
 **Relations**  
@@ -159,16 +165,15 @@ helpers in order.
 **Status**: Active (module marker only).
 
 ### `src/data/processing/process_deepglobe_dataset.py`
-**Purpose**: Multiprocessing script that walks all DeepGlobe splits, generates
-patches, and writes `data/metadata/master_registry.csv`.  
+**Purpose**: Batch script that walks all DeepGlobe splits, generates patches,
+and writes `data/metadata/master_registry.csv`.  
 **Status**: Active for offline preprocessing.
 
 **Functions and Status**
-1. `process_single_image(image_path, mask_path, output_base, split, ...)`  
-   - **Role**: Worker function that calls `process_deepglobe_image_pair()` and
-     builds per‑image metadata.  
-   - **Used by**: `process_deepglobe_dataset()` via `multiprocessing.Pool`.  
-   - **Status**: Active.
+1. `find_all_image_mask_pairs(data_dir, split)`  
+   - **Role**: Discovers DeepGlobe image/mask pairs for a split.  
+   - **Used by**: `process_deepglobe_dataset()`.  
+   - **Status**: Active (wrapper around `preprocess_deepglobe.find_deepglobe_image_pairs`).
 
 2. `create_master_registry(all_results, output_dir)`  
    - **Role**: Builds the DeepGlobe master registry CSV rows.  
@@ -181,7 +186,7 @@ patches, and writes `data/metadata/master_registry.csv`.
    - **Status**: Active (batch driver).
 
 **Relations**  
-`process_deepglobe_dataset()` → `process_single_image()` → `process_deepglobe_image_pair()`
+`process_deepglobe_dataset()` → `process_deepglobe_image_pair()`
 (from `preprocess_deepglobe.py`). Registry creation uses the metadata produced
 by `process_deepglobe_image_pair()`.
 
@@ -249,7 +254,8 @@ test‑tier wrapper around the main xBD preprocessing pipeline.
   except one noted below.
 
 **Currently Unused (but still useful utility)**
-- None in preprocessing after recent refactor.
+- `validate_deepglobe_mask()` in `preprocess_deepglobe.py` is not referenced
+  elsewhere. It is not deprecated, but it is not called by the pipeline.
 
 ---
 
