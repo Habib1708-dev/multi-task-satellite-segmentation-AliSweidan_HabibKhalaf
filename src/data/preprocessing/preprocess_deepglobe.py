@@ -7,6 +7,7 @@ into standardized 512x512 patches with synchronized semantic masks.
 
 import numpy as np
 from typing import Tuple, Dict, List, Optional, Generator
+from pathlib import Path
 import cv2
 
 
@@ -31,7 +32,7 @@ DEEPGLOBE_CLASS_NAMES = {
     6: "Unknown/Void"
 }
 
-
+#look up table for the conversion of rgb to class ids
 def _build_deepglobe_lut() -> np.ndarray:
     """
     Build a NumPy Lookup Table (LUT) of size 256^3 for RGB-to-class-ID conversion.
@@ -245,7 +246,42 @@ def extract_sliding_window_patches(
     return patches
 
 
-def tile_deepglobe_image_pair(
+def find_deepglobe_image_pairs(
+    data_dir: Path,
+    split: str
+) -> List[Tuple[str, str]]:
+    """
+    Find all image-mask pairs in a given split directory.
+    
+    Args:
+        data_dir: Path to the DeepGlobe dataset root
+        split: Split name ('train', 'valid', 'test')
+        
+    Returns:
+        List of tuples: [(image_path, mask_path), ...]
+    """
+    split_dir = data_dir / split
+    if not split_dir.exists():
+        print(f"Warning: Split directory not found: {split_dir}")
+        return []
+    
+    image_files = sorted(split_dir.glob("*_sat.jpg"))
+    pairs = []
+    
+    for img_path in image_files:
+        # Extract ID from image filename (e.g., "100694_sat.jpg" -> "100694")
+        img_id = img_path.stem.replace("_sat", "")
+        mask_path = split_dir / f"{img_id}_mask.png"
+        
+        if mask_path.exists():
+            pairs.append((str(img_path), str(mask_path)))
+        else:
+            print(f"Warning: Mask not found for {img_path.name}")
+    
+    return pairs
+
+
+def process_deepglobe_image_pair(
     image_path: str,
     mask_rgb_path: str,
     output_dir: str,
@@ -266,8 +302,8 @@ def tile_deepglobe_image_pair(
     5. Save patches to disk
     
     Args:
-        image_path: Path to input RGB image (2448×2448)
-        mask_rgb_path: Path to input RGB mask (2448×2448)
+        image_path: Path to input RGB image (2448x2448)
+        mask_rgb_path: Path to input RGB mask (2448x2448)
         output_dir: Directory to save extracted patches
         patch_size: Size of each patch (default: 512)
         stride: Stride for sliding window (default: 484)

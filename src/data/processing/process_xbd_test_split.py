@@ -17,6 +17,7 @@ from src.data.processing.process_xbd_dataset import (
     process_xbd_dataset,
     create_master_registry
 )
+from src.data.preprocessing.preprocess_xbd import find_xbd_image_pairs
 
 
 def process_xbd_test_split(
@@ -53,7 +54,6 @@ def process_xbd_test_split(
     print("=" * 70)
     
     # Process only test tier
-    from src.data.preprocessing.preprocess_xbd import find_xbd_image_pairs
     from src.data.processing.process_xbd_dataset import process_single_image_pair
     from functools import partial
     import multiprocessing as mp

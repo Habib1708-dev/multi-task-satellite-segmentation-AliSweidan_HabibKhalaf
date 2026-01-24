@@ -28,7 +28,10 @@ except ImportError:
 project_root = Path(__file__).parent.parent.parent.parent
 sys.path.insert(0, str(project_root / "src"))
 
-from src.data.preprocessing.preprocess_deepglobe import tile_deepglobe_image_pair
+from src.data.preprocessing.preprocess_deepglobe import (
+    process_deepglobe_image_pair,
+    find_deepglobe_image_pairs
+)
 
 
 def find_all_image_mask_pairs(data_dir: Path, split: str) -> List[Tuple[str, str]]:
@@ -42,25 +45,7 @@ def find_all_image_mask_pairs(data_dir: Path, split: str) -> List[Tuple[str, str
     Returns:
         List of tuples: [(image_path, mask_path), ...]
     """
-    split_dir = data_dir / split
-    if not split_dir.exists():
-        print(f"Warning: Split directory not found: {split_dir}")
-        return []
-    
-    image_files = sorted(split_dir.glob("*_sat.jpg"))
-    pairs = []
-    
-    for img_path in image_files:
-        # Extract ID from image filename (e.g., "100694_sat.jpg" -> "100694")
-        img_id = img_path.stem.replace("_sat", "")
-        mask_path = split_dir / f"{img_id}_mask.png"
-        
-        if mask_path.exists():
-            pairs.append((str(img_path), str(mask_path)))
-        else:
-            print(f"Warning: Mask not found for {img_path.name}")
-    
-    return pairs
+    return find_deepglobe_image_pairs(data_dir, split)
 
 
 def process_single_image(
@@ -99,7 +84,7 @@ def process_single_image(
         output_dir = output_base / "deepglobe" / split / img_id
         
         # Process the image pair
-        metadata = tile_deepglobe_image_pair(
+        metadata = process_deepglobe_image_pair(
             image_path=image_path,
             mask_rgb_path=mask_path,
             output_dir=str(output_dir),
