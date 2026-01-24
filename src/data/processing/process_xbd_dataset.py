@@ -205,6 +205,49 @@ def create_master_registry(all_results: List[Dict], output_dir: Path) -> pd.Data
     return df
 
 
+def _merge_with_existing_registry(
+    new_df: pd.DataFrame,
+    registry_path: Path,
+    tiers_to_replace: List[str]
+) -> pd.DataFrame:
+    """
+    Merge new tier results into an existing registry, replacing matching tiers.
+    
+    Args:
+        new_df: Newly generated registry rows
+        registry_path: Existing registry CSV path
+        tiers_to_replace: Tiers to remove from existing before appending
+    
+    Returns:
+        Combined DataFrame
+    """
+    if not registry_path.exists():
+        print(f"\nWARNING: Existing metadata not found at {registry_path}")
+        print("Creating new metadata file from provided tiers only...")
+        return new_df
+    
+    print(f"\n{'='*70}")
+    print("Loading Existing Metadata")
+    print(f"{'='*70}")
+    existing_df = pd.read_csv(registry_path)
+    print(f"Existing patches: {len(existing_df):,}")
+    
+    if 'tier' in existing_df.columns:
+        existing_tiers = set(existing_df['tier'].unique().tolist())
+        replace_set = set(tiers_to_replace)
+        overlap = existing_tiers.intersection(replace_set)
+        if overlap:
+            print(f"\nReplacing tiers in existing metadata: {sorted(overlap)}")
+            existing_df = existing_df[~existing_df['tier'].isin(replace_set)]
+            print(f"Remaining patches after removal: {len(existing_df):,}")
+    else:
+        print("WARNING: Existing metadata has no 'tier' column; appending without tier replacement.")
+    
+    combined_df = pd.concat([existing_df, new_df], ignore_index=True)
+    print(f"Total patches after appending: {len(combined_df):,}")
+    return combined_df
+
+
 def process_xbd_dataset(
     data_dir: Path,
     output_base: Path,
@@ -212,7 +255,8 @@ def process_xbd_dataset(
     num_workers: int = None,
     patch_size: int = 512,
     stride: int = 484,
-    image_mode: str = "concatenate"
+    image_mode: str = "concatenate",
+    append_to_existing: bool = False
 ):
     """
     Process the full xBD dataset with multiprocessing.
@@ -225,6 +269,7 @@ def process_xbd_dataset(
         patch_size: Size of each patch (default: 512)
         stride: Stride for sliding window (default: 484)
         image_mode: "concatenate" for 6-channel or "siamese" for separate streams
+        append_to_existing: If True, append tiers into existing registry (replacing matching tiers)
     """
     if num_workers is None:
         num_workers = mp.cpu_count()
@@ -239,6 +284,7 @@ def process_xbd_dataset(
     print(f"Patch size: {patch_size}x{patch_size}")
     print(f"Stride: {stride}")
     print(f"Image mode: {image_mode}")
+    print(f"Append to existing registry: {append_to_existing}")
     print("=" * 70)
     
     # Create output directories
@@ -310,6 +356,12 @@ def process_xbd_dataset(
     
     # Save registry
     registry_path = metadata_dir / "xbd_master_registry.csv"
+    if append_to_existing:
+        registry_df = _merge_with_existing_registry(
+            registry_df,
+            registry_path,
+            tiers_to_replace=tiers
+        )
     registry_df.to_csv(registry_path, index=False)
     print(f"Saved master registry to: {registry_path}")
     print(f"Total patches in registry: {len(registry_df):,}")
