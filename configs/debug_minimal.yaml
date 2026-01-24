@@ -1,0 +1,87 @@
+# configs/debug_minimal.yaml
+# Minimal debug config for testing DG pipeline with plain CE loss
+#
+# Usage:
+#   python main.py --run-name debug_test --warmup-epochs 1 --warmup-steps-per-epoch 500 --epochs 1 --config configs/debug_minimal.yaml
+#
+# This config disables all "fancy" features to isolate basic training:
+# - Plain CE loss only (no Dice, no Focal, no advanced losses)
+# - No class weights (uniform)
+# - No OHEM
+# - No uncertainty MTL
+# - No rare class sampling
+#
+# If training still collapses with this config, the issue is in the
+# data pipeline, labels, or model architecture - not the loss functions.
+
+# ============================================================================
+# LOSS CONFIGURATION - Plain CE only
+# ============================================================================
+
+# IMPORTANT: Set this to false to prevent override
+use_advanced_losses: false
+
+# Use ce_dice but with dice_weight=0 to get plain CE
+loss_type_lc: "ce_dice"
+loss_type_dmg: "ce_dice"
+
+# Disable Dice (setting weight to 0 makes it plain CE)
+dice_weight: 0.0
+
+# Disable class weights for simpler debugging
+dg_use_class_weights: false
+xbd_use_class_weights: false
+
+# No label smoothing
+xbd_label_smoothing: 0.0
+
+# ============================================================================
+# DISABLE OHEM
+# ============================================================================
+
+ohem:
+  enabled: false
+
+# ============================================================================
+# DISABLE RARE SAMPLING
+# ============================================================================
+
+rare_sampling:
+  enabled: false
+
+# ============================================================================
+# DISABLE UNCERTAINTY MTL
+# ============================================================================
+
+uncertainty_mtl:
+  enabled: false
+
+# ============================================================================
+# TRAINING SETTINGS - Conservative for debugging
+# ============================================================================
+
+# Higher learning rate to escape collapse faster
+optimizer:
+  type: "adamw"
+  lr: 3e-4              # Higher than production (5e-5) for debugging
+  weight_decay: 1e-4
+
+# Disable LR warmup for debugging
+lr_scheduler:
+  enabled: true
+  type: "cosine"
+  warmup_epochs: 0      # No warmup
+  warmup_start_lr: 3e-4 # Same as lr (no warmup)
+
+# Keep gradient clipping for stability
+training:
+  max_grad_norm: 1.0
+
+# ============================================================================
+# LOGGING - Keep enabled for debugging
+# ============================================================================
+
+logging:
+  use_tensorboard: true
+  use_wandb: false
+  log_per_class_metrics: true
