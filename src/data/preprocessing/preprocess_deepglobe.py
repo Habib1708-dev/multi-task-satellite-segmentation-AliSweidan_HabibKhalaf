@@ -11,6 +11,27 @@ from pathlib import Path
 import cv2
 
 
+# DeepGlobe Land Cover Color to Class ID Mapping
+DEEPGLOBE_COLOR_MAP = {
+    (0, 255, 255): 0,    # Urban
+    (255, 255, 0): 1,    # Agriculture
+    (255, 0, 255): 2,    # Range
+    (0, 255, 0): 3,      # Forest
+    (0, 0, 255): 4,      # Water
+    (255, 255, 255): 5,  # Barren
+    (0, 0, 0): 6,        # Unknown/Void
+}
+
+DEEPGLOBE_CLASS_NAMES = {
+    0: "Urban",
+    1: "Agriculture",
+    2: "Range",
+    3: "Forest",
+    4: "Water",
+    5: "Barren",
+    6: "Unknown/Void"
+}
+
 #look up table for the conversion of rgb to class ids
 def _build_deepglobe_lut() -> np.ndarray:
     """
@@ -102,6 +123,26 @@ def convert_deepglobe_rgb_to_class_ids(mask_rgb: np.ndarray) -> np.ndarray:
     mask_class_ids = lut[index_map]
     
     return mask_class_ids
+
+
+def validate_deepglobe_mask(mask_class_ids: np.ndarray) -> bool:
+    """
+    Validate that the mask contains only valid class IDs [0-6].
+    
+    Args:
+        mask_class_ids: Single-channel mask with class IDs
+        
+    Returns:
+        True if mask is valid, False otherwise
+    """
+    unique_values = np.unique(mask_class_ids)
+    valid_ids = set(range(7))  # IDs 0-6
+    
+    if not set(unique_values).issubset(valid_ids):
+        invalid_ids = set(unique_values) - valid_ids
+        raise ValueError(f"Mask contains invalid class IDs: {invalid_ids}")
+    
+    return True
 
 
 def extract_sliding_window_patches(
