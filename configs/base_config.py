@@ -269,9 +269,9 @@ BASE_CONFIG = {
         "max_weight": 6.0,
         "normalize_weights": True,
         "blend_weights": {
-            "rare": 0.5,
-            "ohem": 0.3,
-            "random": 0.2
+            "rare": 1.0,
+            "ohem": 0.0,
+            "random": 0.0
         },
         "disable_ohem_during_warmup": True
     },

@@ -302,7 +302,7 @@ def create_dataloaders(
     min_weight = rare_sampling_config.get("min_weight", 1.0)
     max_weight = rare_sampling_config.get("max_weight", 6.0)
     normalize_weights = rare_sampling_config.get("normalize_weights", True)
-    blend_weights = rare_sampling_config.get("blend_weights", {"rare": 0.5, "ohem": 0.3, "random": 0.2})
+    blend_weights = rare_sampling_config.get("blend_weights", {"rare": 1.0, "ohem": 0.0, "random": 0.0})
     disable_ohem_during_warmup = rare_sampling_config.get("disable_ohem_during_warmup", True)
 
     # Precompute density-aware weights for DG and xBD
@@ -403,7 +403,7 @@ def create_dataloaders(
             dg_steps = max(1, len(dg_train_dataset) // batch_size)
             dg_blended_probs = blend_probabilities(
                 dg_rare_probs,
-                {"rare": blend_weights.get("rare", 0.5), "random": blend_weights.get("random", 0.2)},
+                {"rare": blend_weights.get("rare", 1.0), "random": blend_weights.get("random", 0.0)},
                 dataset_size=len(dg_train_dataset)
             )
             dg_batch_sampler = WeightedBatchSampler(
@@ -467,7 +467,7 @@ def create_dataloaders(
             xbd_steps = max(1, len(xbd_train_dataset) // batch_size)
             xbd_blended_probs = blend_probabilities(
                 xbd_rare_probs,
-                {"rare": blend_weights.get("rare", 0.5), "random": blend_weights.get("random", 0.2)},
+                {"rare": blend_weights.get("rare", 1.0), "random": blend_weights.get("random", 0.0)},
                 dataset_size=len(xbd_train_dataset)
             )
             xbd_batch_sampler = WeightedBatchSampler(
