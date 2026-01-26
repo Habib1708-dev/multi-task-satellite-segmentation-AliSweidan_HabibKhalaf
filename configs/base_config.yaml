@@ -435,11 +435,11 @@ rare_sampling:
   normalize_weights: true
 
   # Blend weights for sampling mixture (rare + OHEM + random)
-  # Default: 100% rare-focused sampling
+  # Default: 80% rare-focused sampling + 20% random
   blend_weights:
-    rare: 1.0
+    rare: 0.8
     ohem: 0.0
-    random: 0.0
+    random: 0.2
 
   # OHEM is fine-tuning: skip OHEM during warmup
   disable_ohem_during_warmup: true
