@@ -27,7 +27,7 @@ def load_labeled_train_tiles(metadata_path: str) -> pd.DataFrame:
     """Load DeepGlobe tiles from the labeled training set only.
     
     Args:
-        metadata_path: Path to master_registry.csv
+        metadata_path: Path to deepglobe_master_registry.csv
         
     Returns:
         DataFrame with only DeepGlobe train tiles that have masks
@@ -227,7 +227,7 @@ def generate_new_metadata(
     
     Args:
         new_df: DataFrame with new DeepGlobe entries
-        original_metadata_path: Path to original master_registry.csv (for reference)
+        original_metadata_path: Path to original deepglobe_master_registry.csv (for reference)
         output_metadata_path: Path to save new metadata CSV (deepglobe_v2_registry.csv)
     """
     print(f"\nGenerating new metadata CSV...")
@@ -241,14 +241,14 @@ def generate_new_metadata(
     # Add new DeepGlobe entries
     combined_df = pd.concat([original_df, new_df], ignore_index=True)
     
-    # Save to new file (don't overwrite master_registry.csv)
+    # Save to new file (don't overwrite deepglobe_master_registry.csv)
     output_metadata_path.parent.mkdir(parents=True, exist_ok=True)
     combined_df.to_csv(output_metadata_path, index=False)
     print(f"  Saved to: {output_metadata_path}")
     print(f"  Total rows: {len(combined_df)}")
     print(f"  DeepGlobe rows: {len(new_df)}")
     print(f"  xBD rows: {len(original_df)}")
-    print(f"\n  NOTE: Original master_registry.csv was NOT modified.")
+    print(f"\n  NOTE: Original deepglobe_master_registry.csv was NOT modified.")
     print(f"  Update BASE_CONFIG['deepglobe_metadata'] to point to: {output_metadata_path.name}")
 
 
@@ -361,7 +361,7 @@ def main():
     
     # Paths
     project_root = Path(__file__).resolve().parent.parent
-    metadata_path = project_root / "data" / "metadata" / "master_registry.csv"
+    metadata_path = project_root / "data" / "metadata" / "deepglobe_master_registry.csv"
     processed_base = project_root / "data" / "processed"
     output_metadata_path = project_root / "data" / "metadata" / "deepglobe_v2_registry.csv"
     

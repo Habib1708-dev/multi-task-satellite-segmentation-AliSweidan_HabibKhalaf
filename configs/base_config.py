@@ -37,8 +37,6 @@ BASE_CONFIG = {
     # ============================================================================
     "w_lc": 1.0,
     "w_dmg": 1.0,
-    "loss_type_lc": "ce_dice",
-    "loss_type_dmg": "ce_dice_focal",
     "use_advanced_losses": False,
     "focal_alpha": 0.25,
     "focal_gamma": 2.0,
@@ -227,15 +225,6 @@ BASE_CONFIG = {
         "log_images_every_n_epochs": 5,
         "log_gradients": False,
         "log_per_class_metrics": True
-    },
-
-    # ============================================================================
-    # TEST-TIME AUGMENTATION (TTA) CONFIGURATION
-    # ============================================================================
-    "tta": {
-        "enabled": False,
-        "augmentations": ["identity", "hflip", "vflip"],
-        "merge_mode": "mean"
     },
 
     # ============================================================================

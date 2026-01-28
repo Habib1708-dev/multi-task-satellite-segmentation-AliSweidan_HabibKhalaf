@@ -1,2 +1,0 @@
-"""xBD preprocessing test suite."""
-

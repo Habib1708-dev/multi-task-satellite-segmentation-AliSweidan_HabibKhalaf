@@ -1,2 +1,0 @@
-"""DeepGlobe preprocessing test suite."""
-

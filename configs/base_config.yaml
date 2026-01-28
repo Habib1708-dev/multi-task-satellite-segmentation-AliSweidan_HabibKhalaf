@@ -69,10 +69,7 @@ w_dmg: 1.0   # Weight for damage loss
 # - "ce_dice_focal": CE + Dice + Focal loss (good for imbalanced data)
 # - "ce_dice_lovasz": CE + Dice + Lovász (Lovász can be ramped for Stage B)
 # - "advanced": Uses UnifiedFocal + TopKDice + Lovász (experimental)
-loss_type_lc: "ce_dice"      # DeepGlobe loss type
-loss_type_dmg: "ce_dice_focal"  # xBD loss type (Focal helps with rare Destroyed class)
-
-# Stage-aware loss overrides (if set, these take precedence over loss_type_* during training)
+# Stage-specific loss types (used by the trainer at each curriculum stage)
 # Stage A (Warmup): DeepGlobe-only by default
 warmup_loss_type_lc: "ce_dice"      # Recommended: weighted CE + Dice for stability
 warmup_loss_type_dmg: "ce_dice"     # Not used in Stage A (DG-only), kept for completeness
@@ -366,21 +363,6 @@ logging:
   log_images_every_n_epochs: 5  # Log sample predictions every N epochs (0 to disable)
   log_gradients: false    # Log gradient histograms (can slow down training)
   log_per_class_metrics: true  # Log per-class IoU/Dice for validation
-
-# ============================================================================
-# TEST-TIME AUGMENTATION (TTA) CONFIGURATION
-# ============================================================================
-
-tta:
-  enabled: false              # Enable test-time augmentation during validation/inference
-  augmentations:              # List of augmentations to apply
-    - "identity"              # Original image (always include)
-    - "hflip"                 # Horizontal flip
-    - "vflip"                 # Vertical flip
-    # - "rot90"               # 90-degree rotation (optional, increases inference time)
-    # - "rot180"              # 180-degree rotation (optional)
-    # - "rot270"              # 270-degree rotation (optional)
-  merge_mode: "mean"          # How to merge predictions: "mean" or "max"
 
 # ============================================================================
 # OHEM (Online Hard Example Mining) CONFIGURATION

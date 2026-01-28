@@ -217,7 +217,7 @@ def process_deepglobe_dataset(
     registry_df = create_master_registry(all_results, metadata_dir)
     
     # Save registry
-    registry_path = metadata_dir / "master_registry.csv"
+    registry_path = metadata_dir / "deepglobe_master_registry.csv"
     registry_df.to_csv(registry_path, index=False)
     print(f"Saved master registry to: {registry_path}")
     print(f"Total patches in registry: {len(registry_df):,}")

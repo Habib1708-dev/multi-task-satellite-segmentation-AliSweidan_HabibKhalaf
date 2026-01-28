@@ -1,7 +1,7 @@
 """
 Production Training Entry Point - Multi-Task Satellite Segmentation
 
-Main entry point for training with production defaults and optional smoke test configuration.
+Training entry point with production defaults and optional smoke test configuration.
 
 Features:
 - Production defaults: ResNet50 + U-Net, advanced losses, Uncertainty MTL, OHEM, Early Stopping
